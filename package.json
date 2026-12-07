@@ -1,0 +1,56 @@
+{
+  "name": "hermes-ygg-app",
+  "version": "0.2.0",
+  "description": "Desktop client for the Hermes Agent Yggdrasil channel",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Hermes Ygg App Contributors",
+    "email": "noreply@example.com"
+  },
+  "homepage": "https://example.com/hermes-ygg-app",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run typecheck && vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "package": "node scripts/package.mjs",
+    "tauri": "tauri",
+    "tauri:sync": "node scripts/tauri-version.mjs sync",
+    "tauri:check": "node scripts/tauri-version.mjs check",
+    "sidecar:fetch": "node scripts/fetch-yggstack.mjs",
+    "release:collect": "node scripts/collect-release-assets.mjs",
+    "release:verify": "node scripts/verify-release-assets.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "highlight.js": "^11.12.0",
+    "lucide-react": "^1.88.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "rehype-sanitize": "^6.0.0",
+    "remark-breaks": "^4.0.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^31.0.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=26.14.0"
+  },
+  "allowScripts": {
+    "fsevents@2.3.3": true
+  }
+}

@@ -1,0 +1,317 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+use crate::errors::AppError;
+use crate::identity::Identity;
+use crate::protocol::ConnectionStatus;
+use crate::sidecar::config;
+use crate::ticket::Ticket;
+
+pub type StatusCallback = Arc<dyn Fn(ConnectionStatus) + Send + Sync>;
+pub type BinaryVerifier = Arc<dyn Fn(&Path) -> Result<(), AppError> + Send + Sync>;
+
+struct Inner {
+    child: Option<Child>,
+    local_port: Option<u16>,
+    ticket: Option<Ticket>,
+    backoff: Duration,
+}
+
+pub struct SidecarManager {
+    binary: PathBuf,
+    identity: Identity,
+    conf_path: PathBuf,
+    peers: Vec<String>,
+    inner: Mutex<Inner>,
+    status: StatusCallback,
+    verifier: BinaryVerifier,
+    backoff_initial: Duration,
+    backoff_max: Duration,
+    ready_timeout: Duration,
+    shutting_down: AtomicBool,
+}
+
+impl SidecarManager {
+    pub fn new(
+        binary: impl Into<PathBuf>,
+        identity: Identity,
+        state_dir: &Path,
+        status: StatusCallback,
+    ) -> Result<Self, AppError> {
+        let peers = config::bundled_peers()?;
+        Ok(Self {
+            binary: binary.into(),
+            identity,
+            conf_path: state_dir.join("ygg.conf"),
+            peers,
+            inner: Mutex::new(Inner {
+                child: None,
+                local_port: None,
+                ticket: None,
+                backoff: Duration::from_millis(500),
+            }),
+            status,
+            verifier: Arc::new(crate::sidecar::install::verify_bundled),
+            backoff_initial: Duration::from_millis(500),
+            backoff_max: Duration::from_secs(30),
+            ready_timeout: Duration::from_secs(10),
+            shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    /// Shortens the retry and readiness timings for integration tests.
+    pub fn with_timing(
+        mut self,
+        backoff_initial: Duration,
+        backoff_max: Duration,
+        ready_timeout: Duration,
+    ) -> Self {
+        self.backoff_initial = backoff_initial;
+        self.backoff_max = backoff_max;
+        self.ready_timeout = ready_timeout;
+        self
+    }
+
+    pub fn with_verifier(mut self, verifier: BinaryVerifier) -> Self {
+        self.verifier = verifier;
+        self
+    }
+
+    fn emit(&self, status: ConnectionStatus) {
+        (self.status)(status);
+    }
+
+    pub async fn status(&self) -> ConnectionStatus {
+        let inner = self.inner.lock().await;
+        if inner.local_port.is_some() {
+            ConnectionStatus::connected()
+        } else {
+            ConnectionStatus::disconnected()
+        }
+    }
+
+    pub async fn local_port(&self) -> Option<u16> {
+        self.inner.lock().await.local_port
+    }
+
+    /// (Re)starts one sidecar process, optionally adding the local TCP mapping.
+    pub async fn start(&self, ticket: Option<Ticket>) -> Result<ConnectionStatus, AppError> {
+        self.shutting_down.store(false, Ordering::SeqCst);
+        // The executable is verified before every spawn, not only at startup.
+        (self.verifier)(&self.binary)?;
+        self.emit(ConnectionStatus::connecting());
+
+        let mut inner = self.inner.lock().await;
+        stop_child(&mut inner).await;
+        inner.local_port = None;
+        inner.ticket = ticket.clone();
+
+        config::write_config(&self.conf_path, self.identity.key_hex(), &self.peers)?;
+
+        let local_port = match &ticket {
+            Some(_) => Some(select_local_port()?),
+            None => None,
+        };
+        inner.local_port = local_port;
+
+        let args = sidecar_args(&self.conf_path, ticket.as_ref(), local_port);
+        let child = Command::new(&self.binary)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| {
+                AppError::sidecar(format!("yggstack could not be started ({}).", error.kind()))
+            })?;
+        inner.child = Some(child);
+
+        if let Some(port) = local_port {
+            let ready = self.wait_until_ready(&mut inner, port).await;
+            if let Err(error) = ready {
+                stop_child(&mut inner).await;
+                inner.local_port = None;
+                self.emit(ConnectionStatus::error(error.message.clone()));
+                return Err(error);
+            }
+            self.emit(ConnectionStatus::connected());
+            return Ok(ConnectionStatus::connected());
+        }
+
+        // No ticket: keep the node running (it may join peers) but report
+        // disconnected because there is no local mapping to connect to.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Some(child) = inner.child.as_mut() {
+            if let Ok(Some(code)) = child.try_wait() {
+                inner.child = None;
+                let error =
+                    AppError::sidecar(format!("yggstack exited during startup (status {code})."));
+                self.emit(ConnectionStatus::error(error.message.clone()));
+                return Err(error);
+            }
+        }
+        self.emit(ConnectionStatus::disconnected());
+        Ok(ConnectionStatus::disconnected())
+    }
+
+    async fn wait_until_ready(&self, inner: &mut Inner, port: u16) -> Result<(), AppError> {
+        let deadline = tokio::time::Instant::now() + self.ready_timeout;
+        loop {
+            if let Some(child) = inner.child.as_mut() {
+                if let Ok(Some(code)) = child.try_wait() {
+                    inner.child = None;
+                    return Err(AppError::sidecar(format!(
+                        "yggstack exited during startup (status {code})."
+                    )));
+                }
+            }
+            if let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_millis(250),
+                TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AppError::sidecar(
+                    "The Yggdrasil local mapping did not become ready in time.",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Restarts a crashed child with bounded exponential backoff.
+    pub async fn monitor(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let (exited, ticket, backoff) = {
+                let mut inner = self.inner.lock().await;
+                let exited = match inner.child.as_mut() {
+                    Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+                    None => false,
+                };
+                if exited {
+                    inner.child = None;
+                    inner.local_port = None;
+                    let backoff = inner.backoff;
+                    inner.backoff = (inner.backoff * 2).min(self.backoff_max);
+                    (true, inner.ticket.clone(), backoff)
+                } else {
+                    (false, None, Duration::ZERO)
+                }
+            };
+
+            if !exited {
+                continue;
+            }
+
+            self.emit(ConnectionStatus::error(
+                "The Yggdrasil sidecar stopped unexpectedly. Reconnecting…",
+            ));
+            tokio::time::sleep(backoff).await;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            match self.start(ticket).await {
+                Ok(_) => {
+                    let mut inner = self.inner.lock().await;
+                    inner.backoff = self.backoff_initial;
+                }
+                Err(error) => self.emit(ConnectionStatus::error(error.message)),
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let mut inner = self.inner.lock().await;
+        stop_child(&mut inner).await;
+        inner.local_port = None;
+        inner.ticket = None;
+        self.emit(ConnectionStatus::disconnected());
+    }
+}
+
+async fn stop_child(inner: &mut Inner) {
+    if let Some(mut child) = inner.child.take() {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    }
+}
+
+pub fn select_local_port() -> Result<u16, AppError> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|_| AppError::sidecar("A local port could not be reserved."))?;
+    let port = listener
+        .local_addr()
+        .map_err(|_| AppError::sidecar("A local port could not be read."))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+pub fn sidecar_args(conf: &Path, ticket: Option<&Ticket>, local_port: Option<u16>) -> Vec<String> {
+    let mut args = vec![
+        "-useconffile".to_owned(),
+        conf.to_string_lossy().into_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+    ];
+    if let (Some(ticket), Some(port)) = (ticket, local_port) {
+        args.push("-local-tcp".to_owned());
+        args.push(ticket.local_mapping(port));
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ticket::parse as parse_ticket;
+
+    const TICKET: &str = "ygg://[202:24ae:c219:8a4a:de94:eae2:b97e:ac87]:4242?key=3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
+
+    #[test]
+    fn builds_the_local_mapping_argument() {
+        let ticket = parse_ticket(TICKET).expect("ticket");
+        let args = sidecar_args(Path::new("/tmp/ygg.conf"), Some(&ticket), Some(4242));
+        assert_eq!(
+            args,
+            vec![
+                "-useconffile",
+                "/tmp/ygg.conf",
+                "-loglevel",
+                "error",
+                "-local-tcp",
+                "127.0.0.1:4242:[202:24ae:c219:8a4a:de94:eae2:b97e:ac87]:4242"
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "-autoconf"));
+    }
+
+    #[test]
+    fn omits_the_mapping_without_a_ticket() {
+        let args = sidecar_args(Path::new("/tmp/ygg.conf"), None, None);
+        assert!(!args.iter().any(|arg| arg == "-local-tcp"));
+        assert!(!args.iter().any(|arg| arg == "-autoconf"));
+    }
+
+    #[test]
+    fn selects_a_free_loopback_port() {
+        let port = select_local_port().expect("port");
+        assert!(port > 0);
+    }
+}

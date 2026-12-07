@@ -1,0 +1,274 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use uuid::Uuid;
+
+use crate::client::run_exchange;
+use crate::errors::{AppError, ErrorCode};
+use crate::events::{EventSink, PromptEvent};
+use crate::identity::Identity;
+use crate::protocol::{is_valid_session_id, ServerFrame};
+use crate::sessions::SessionStore;
+use crate::sidecar::manager::SidecarManager;
+
+const PROMPT_TEXT_LIMIT: usize = 200_000;
+
+pub struct PromptCoordinator {
+    identity: Identity,
+    sidecar: Arc<SidecarManager>,
+    sessions: SessionStore,
+    events: Arc<dyn EventSink>,
+    busy: AtomicBool,
+    in_flight: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+impl PromptCoordinator {
+    pub fn new(
+        identity: Identity,
+        sidecar: Arc<SidecarManager>,
+        sessions: SessionStore,
+        events: Arc<dyn EventSink>,
+    ) -> Self {
+        Self {
+            identity,
+            sidecar,
+            sessions,
+            events,
+            busy: AtomicBool::new(false),
+            in_flight: Mutex::new(None),
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    /// Starts one prompt. One turn may be in flight per application.
+    pub async fn send_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: &str,
+    ) -> Result<String, AppError> {
+        if !is_valid_session_id(session_id) {
+            return Err(AppError::configuration("Invalid session id."));
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(AppError::configuration("The prompt cannot be empty."));
+        }
+        if text.chars().count() > PROMPT_TEXT_LIMIT {
+            return Err(AppError::configuration("The prompt is too long."));
+        }
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "A response is already in progress. Wait for it to finish.",
+            ));
+        }
+
+        let finish = || self.busy.store(false, Ordering::SeqCst);
+
+        let Some(local_port) = self.sidecar.local_port().await else {
+            finish();
+            return Err(AppError::new(
+                ErrorCode::ConnectionClosed,
+                "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
+            ));
+        };
+
+        let user = match self.sessions.append_user_message(session_id, text) {
+            Ok(message) => message,
+            Err(error) => {
+                finish();
+                return Err(error);
+            }
+        };
+        let _ = user;
+        let assistant = match self.sessions.begin_assistant_message(session_id) {
+            Ok(message) => message,
+            Err(error) => {
+                finish();
+                return Err(error);
+            }
+        };
+        self.events.history_changed();
+
+        let request_id = Uuid::new_v4().to_string();
+        let response_request_id = request_id.clone();
+        let session_id = session_id.to_owned();
+        let text = text.to_owned();
+        let identity = self.identity.clone();
+        let sessions = self.sessions.clone();
+        let events = Arc::clone(&self.events);
+        let coordinator = Arc::clone(self);
+        let assistant_id = assistant.id.clone();
+        let assistant_for_callback = assistant_id.clone();
+        let terminal = Arc::new(AtomicBool::new(false));
+        let terminal_for_callback = Arc::clone(&terminal);
+
+        let handle = tauri::async_runtime::spawn(async move {
+            let request_for_callback = request_id.clone();
+            let session_for_callback = session_id.clone();
+            let sessions_for_callback = sessions.clone();
+            let events_for_callback = Arc::clone(&events);
+
+            let result =
+                run_exchange(
+                    local_port,
+                    &identity,
+                    &session_id,
+                    &text,
+                    move |frame| match frame {
+                        ServerFrame::Start { .. } => {
+                            events_for_callback.prompt_event(PromptEvent::Start {
+                                request_id: request_for_callback.clone(),
+                                session_id: session_for_callback.clone(),
+                            });
+                        }
+                        ServerFrame::Delta { content } => {
+                            sessions_for_callback.append_delta(
+                                &session_for_callback,
+                                &assistant_for_callback,
+                                &content,
+                            );
+                            events_for_callback.prompt_event(PromptEvent::Delta {
+                                request_id: request_for_callback.clone(),
+                                content,
+                            });
+                        }
+                        ServerFrame::Done => {
+                            terminal_for_callback.store(true, Ordering::SeqCst);
+                            let _ = sessions_for_callback
+                                .complete_assistant(&session_for_callback, &assistant_for_callback);
+                            events_for_callback.prompt_event(PromptEvent::Done {
+                                request_id: request_for_callback.clone(),
+                                session_id: session_for_callback.clone(),
+                            });
+                        }
+                        ServerFrame::Error { message } => {
+                            terminal_for_callback.store(true, Ordering::SeqCst);
+                            let _ = sessions_for_callback.fail_assistant(
+                                &session_for_callback,
+                                &assistant_for_callback,
+                                ErrorCode::Server,
+                                &message,
+                            );
+                            events_for_callback.prompt_event(PromptEvent::Error {
+                                request_id: request_for_callback.clone(),
+                                session_id: session_for_callback.clone(),
+                                code: ErrorCode::Server,
+                                message,
+                            });
+                        }
+                    },
+                )
+                .await;
+
+            if !terminal.load(Ordering::SeqCst) {
+                let error = result.err().unwrap_or_else(|| {
+                    AppError::new(
+                        ErrorCode::ConnectionClosed,
+                        "The turn ended before the terminal frame.",
+                    )
+                });
+                let _ =
+                    sessions.fail_assistant(&session_id, &assistant_id, error.code, &error.message);
+                events.prompt_event(PromptEvent::Error {
+                    request_id,
+                    session_id,
+                    code: error.code,
+                    message: error.message,
+                });
+            }
+
+            events.history_changed();
+            coordinator.busy.store(false, Ordering::SeqCst);
+            *coordinator
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        });
+
+        *self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        Ok(response_request_id)
+    }
+
+    /// Runs `/model <model> --provider <slug>` without touching the transcript
+    /// or prompt events, and returns the gateway's reply text on success.
+    pub async fn select_model(
+        &self,
+        session_id: &str,
+        model: &str,
+        provider: &str,
+    ) -> Result<String, AppError> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "A response is already in progress. Wait for it to finish.",
+            ));
+        }
+        let Some(local_port) = self.sidecar.local_port().await else {
+            self.busy.store(false, Ordering::SeqCst);
+            return Err(AppError::new(
+                ErrorCode::ConnectionClosed,
+                "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
+            ));
+        };
+
+        let text = format!("/model {model} --provider {provider}");
+        let mut reply = String::new();
+        let mut failure = None;
+        let mut done = false;
+        let result = run_exchange(
+            local_port,
+            &self.identity,
+            session_id,
+            &text,
+            |frame| match frame {
+                ServerFrame::Delta { content } => reply.push_str(&content),
+                ServerFrame::Done => done = true,
+                ServerFrame::Error { message } => {
+                    failure = Some(AppError::new(ErrorCode::Server, message));
+                }
+                ServerFrame::Start { .. } => {}
+            },
+        )
+        .await;
+        self.busy.store(false, Ordering::SeqCst);
+
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        result?;
+        if !done {
+            return Err(AppError::internal(
+                "The model switch ended without a terminal response from the server.",
+            ));
+        }
+        Ok(reply)
+    }
+
+    pub async fn shutdown(&self) {
+        let handle = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+        self.sessions.interrupt_streaming();
+        self.busy.store(false, Ordering::SeqCst);
+    }
+}

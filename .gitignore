@@ -1,0 +1,48 @@
+# Dependencies
+node_modules/
+
+# Build output: Vite renderer and Tauri bundles
+out/
+dist/
+/release/
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/binaries/
+
+# TypeScript / Vite caches
+*.tsbuildinfo
+.vite/
+
+# Test artifacts
+coverage/
+.vitest/
+
+# Logs
+logs/
+*.log
+
+# Environment files (never commit secrets)
+.env
+.env.*
+!.env.example
+
+# Local runtime data (Yggdrasil keys, config, sessions). Stored outside the
+# repository; these patterns catch stray copies from manual testing.
+ygg.key
+ygg.conf
+config.json
+*.ygg-key
+
+# OS / editor cruft
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+ehthumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Container build caches
+.cache/

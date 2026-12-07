@@ -1,0 +1,14 @@
+Yggdrasil sidecar notice
+========================
+
+This application bundles yggstack 1.0.7, built from
+https://github.com/yggdrasil-network/yggdrasil-go
+
+Upstream release artifacts are republished at
+https://github.com/Dima-Migunov/hermes-ygg-channel/releases/tag/yggstack-1.0.7
+
+Yggdrasil and yggstack are licensed under the GNU Lesser General Public
+License, version 3. The full license text is in LICENSE-yggdrasil.txt.
+
+The pinned SHA-256 digests are recorded in manifest.json and repeated in the
+release SHA256SUMS.txt.

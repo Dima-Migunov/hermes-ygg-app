@@ -1,0 +1,46 @@
+[package]
+name = "hermes-ygg-app"
+version = "0.2.0"
+description = "Desktop client for the Hermes Agent Yggdrasil channel"
+authors = ["Hermes Ygg App Contributors"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.91"
+default-run = "hermes-ygg-app"
+
+[features]
+stub = []
+
+[[bin]]
+name = "yggstack-stub"
+path = "src/bin/yggstack-stub.rs"
+required-features = ["stub"]
+
+[lib]
+name = "hermes_ygg_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "io-util", "fs"] }
+ed25519-dalek = { version = "2", features = [] }
+sha2 = "0.10"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+rand = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

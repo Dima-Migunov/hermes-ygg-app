@@ -1,0 +1,197 @@
+# Hermes Ygg App
+
+Desktop client for the Hermes Agent Yggdrasil channel.
+One installer, zero network setup: the app bundles a pinned `yggstack` userspace
+node, joins the public Yggdrasil network, and streams chat over the channel's
+signed-hello protocol.
+
+- Windows x64 (NSIS)
+- macOS arm64 (DMG)
+- Linux x64 and arm64 (AppImage and deb)
+
+The app does **not** use Iroh, a system-wide Yggdrasil install, a TUN device,
+root access, or a tunnel.
+
+## Install
+
+Download the installer for your platform from the latest GitHub release:
+
+| Platform | Asset |
+| --- | --- |
+| Windows x64 | `hermes-ygg-app-<version>-win-x64.exe` |
+| macOS arm64 | `hermes-ygg-app-<version>-mac-arm64.dmg` |
+| Linux x64 | `hermes-ygg-app-<version>-linux-x86_64.AppImage` / `.deb` |
+| Linux arm64 | `hermes-ygg-app-<version>-linux-arm64.AppImage` / `.deb` |
+
+`SHA256SUMS.txt` covers every installer and the bundled sidecar.
+`LICENSE-yggdrasil.txt` and `YGGSTACK-NOTICE.txt` carry the LGPL-3.0 and source
+information for `yggstack`.
+
+Linux packages need WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`). The deb declares it;
+for the AppImage install it with your distribution's package manager.
+
+## First run
+
+1. Open **Settings**.
+2. Copy the **client public key**.
+3. On the Hermes host, allowlist it:
+
+   ```
+   /ygg_allow <client public key>
+   ```
+
+4. Copy the dial ticket from `/ygg_info` and paste it into the ticket field:
+
+   ```
+   ygg://[200:...]:4242?key=<server public key>
+   ```
+
+5. Save the ticket. The status moves to **Connected** and chat is enabled.
+
+The ticket address is derived from its key and verified locally, so a mistyped
+or mismatched ticket is rejected before connecting. The client key is stable
+across restarts; if you delete `ygg.key`, the public key changes and the
+operator must allowlist the new one.
+
+## Features
+
+- Streaming Markdown responses with a composer disabled while a turn runs.
+- Local sessions: create, switch, and restore chats across restarts.
+- Model picker backed by the channel's bounded model catalog; selection runs
+  `/model <model> --provider <slug>` through the gateway.
+- Copy actions for the client Yggdrasil address and public key.
+- System / Light / Dark appearance.
+- Connection states: disconnected, connecting, connected, error.
+- User-safe errors, including the `/ygg_allow` hint for `unauthorized`.
+- No attachments, generative UI, command palette, auto-updates, or Android in
+  this release line.
+
+## Development
+
+All builds and tests run in the project container; the host only needs Docker.
+
+```bash
+docker build -t hermes-ygg-builder container
+mkdir -p .cache/home .cache/cargo .cache/target
+docker run --rm -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" \
+  -e HOME=/work/.cache/home -e CARGO_HOME=/work/.cache/cargo \
+  -e CARGO_TARGET_DIR=/work/.cache/target \
+  hermes-ygg-builder npm ci
+```
+
+Add the same `docker run` arguments to the commands below.
+
+| Task | Command |
+| --- | --- |
+| Typecheck renderer | `npm run typecheck` |
+| All JS tests | `npm test` |
+| Build renderer | `npm run build` |
+| Fetch pinned sidecar | `node scripts/fetch-yggstack.mjs` |
+| Rust tests | `cargo test --manifest-path src-tauri/Cargo.toml --features stub` |
+| Rust lint | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features stub -- -D warnings` |
+| Rust format | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` |
+| Version consistency | `npm run tauri:check` |
+| Platform installers | `npm run package` |
+
+Run the app locally:
+
+```bash
+node scripts/fetch-yggstack.mjs
+npm run tauri -- dev
+```
+
+CI order: `tauri:check` → `typecheck` → `npm test` → `cargo test` →
+`clippy` → `fmt`. Tooling details, the sidecar pin, and release steps are in
+[docs/development.md](docs/development.md), [docs/sidecar.md](docs/sidecar.md),
+and [docs/release.md](docs/release.md).
+
+## Architecture
+
+| Path | Purpose |
+| --- | --- |
+| `src/renderer/` | React 19 UI. No filesystem, key, or network access. |
+| `src/shared/` | Frozen `IpcApi` and renderer-facing types. |
+| `src-tauri/src/` | Native backend: identity, ticket, protocol client, sidecar, storage, bridge. |
+| `sidecar/` | `yggstack` manifest, peer snapshot, license, notice. |
+| `scripts/` | Sidecar fetch, packaging, release assembly. |
+| `tests/renderer/` | jsdom renderer tests. |
+| `tests/release/` | Tooling and release tests. |
+| `src-tauri/tests/` | Fake-server and sidecar-manager integration tests. |
+
+The renderer reaches Rust through thirteen Tauri commands and three events:
+identity/config, connection, sessions, prompt submission, `prompt:event`,
+`connection:status-changed`, and `history:changed`. Every command checks the
+`main` window label and validates its payload.
+
+The client runs one `yggstack` child process:
+
+```
+yggstack -useconffile <data>/ygg.conf \
+  -local-tcp 127.0.0.1:<local-port>:[<server-address>]:<server-port>
+```
+
+The config is composed on every start from `ygg.key`, the bundled public-peer
+snapshot, and `AdminListen: none`. `-autoconf` is never used.
+
+## Protocol
+
+Protocol 1 uses one TCP connection per prompt, newline-delimited JSON frames,
+and a 64 KiB line cap:
+
+1. Server: `{"type":"challenge","protocol":1,"nonce":"<64 hex>"}`
+2. Client signs `hermes-ygg-hello/1 <nonce> <pubkey>` with its Ed25519 key and
+   sends `hello` with `protocol`, `pubkey`, `nonce`, `sig`, `features`.
+3. Server answers `hello`.
+4. Client sends one `prompt` with `session_id` and `text`.
+5. Server sends `start`, zero or more `delta`, then `done` or `error`.
+
+The full exchange and error table are in [docs/protocol.md](docs/protocol.md).
+
+## Data and security
+
+Runtime data stays in the Tauri application data directory, never in the
+repository:
+
+| File | Mode | Contents |
+| --- | --- | --- |
+| `ygg.key` | `0600` | Ed25519 key used for the node and signed hello |
+| `ygg.conf` | `0600` | static `yggstack` config |
+| `config.json` | `0600` | saved ticket |
+| `sessions/<id>.json` | `0600` | chat history |
+
+Writes are atomic, symlinked or group/world-readable private files are refused,
+and a corrupt key is never replaced silently. The renderer never receives key
+material or network objects. The bundled sidecar is verified against its pinned
+SHA-256 before every spawn; macOS release builds verify the app bundle's code
+signature instead. See [docs/data.md](docs/data.md) and
+[docs/security.md](docs/security.md).
+
+## Release
+
+Versions come from `package.json`. After a bump:
+
+```bash
+npm run tauri:sync
+npm run tauri:check
+```
+
+Push a tag equal to `v<version>`; a mismatch fails before packaging. A release
+publishes the six desktop installers, `SHA256SUMS.txt`, the Yggdrasil license,
+and the sidecar source notice. See [docs/release.md](docs/release.md).
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `unauthorized` | Copy the client public key from Settings and run `/ygg_allow <key>` on the Hermes host. |
+| Ticket rejected as mismatched | Copy the ticket from `/ygg_info` again; the address must derive from its key. |
+| Status stays disconnected | Check that a ticket is saved and that the Hermes channel is running. |
+| `The bundled yggstack executable is missing` | Reinstall the app; do not run from a partial build. |
+| Timeout | The server may be offline or unreachable over Yggdrasil; retry, then check `/ygg_info`. |
+| Corrupt key error | Restore `ygg.key` from backup, or remove it deliberately to create a new identity and allowlist the new key. |
+
+## License
+
+The application is MIT licensed. The bundled Yggdrasil sidecar is LGPL-3.0;
+see [sidecar/LICENSE-yggdrasil.txt](sidecar/LICENSE-yggdrasil.txt) and
+[sidecar/NOTICE.txt](sidecar/NOTICE.txt).
