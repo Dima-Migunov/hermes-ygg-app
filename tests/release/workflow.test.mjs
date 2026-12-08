@@ -32,9 +32,10 @@ describe('CI workflows', () => {
   it('builds the four supported desktop targets', () => {
     const release = read('.github/workflows/release.yml')
     expect(release).toContain('windows-latest')
-    expect(release).toContain('macos-14')
+    expect(release).toContain('macos-15')
     expect(release).toContain('ubuntu-24.04')
     expect(release).toContain('ubuntu-24.04-arm')
+    expect(release).toContain('needs: [check, verify]')
     expect(release).toContain('scripts/fetch-yggstack.mjs')
     expect(release).toContain('verify-release-assets.mjs')
   })
