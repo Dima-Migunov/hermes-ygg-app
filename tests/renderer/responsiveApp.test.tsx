@@ -245,8 +245,8 @@ beforeEach(() => {
       disconnect(): void {}
     },
   )
-  api.getIdentity.mockResolvedValue({ nodeId: 'client-node' })
-  api.getConfig.mockResolvedValue({ serverTicket: null, serverNodeId: null, relayUrl: null })
+  api.getIdentity.mockResolvedValue({ address: 'client-address', publicKey: 'client-key' })
+  api.getConfig.mockResolvedValue({ ticket: null })
   api.getConnectionStatus.mockResolvedValue({ state: 'connected' })
   api.listSessions.mockResolvedValue([session, secondSession])
   api.getActiveSession.mockResolvedValue(snapshot())
@@ -304,7 +304,7 @@ beforeEach(() => {
   api.checkForUpdate.mockResolvedValue({
     phase: 'idle',
     currentVersion: '0.12.0',
-    releaseUrl: 'https://github.com/Dima-Migunov/hermes-iroh-app/releases/latest',
+    releaseUrl: 'https://github.com/Dima-Migunov/hermes-ygg-app/releases/latest',
   })
   api.onUpdaterState.mockReturnValue(() => undefined)
 })

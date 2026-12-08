@@ -66,7 +66,7 @@ describe('Sidebar expanded state', () => {
     const html = render()
 
     expect(html).toContain('class="sidebar sidebar--expanded"')
-    expect(html).toContain('Hermes Iroh')
+    expect(html).toContain('Hermes Ygg')
     expect(html).toContain('0.7.2')
     expect(html).toContain('>Sessions</h2>')
     expect(html).toContain('First session')

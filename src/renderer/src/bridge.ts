@@ -77,11 +77,11 @@ function requirePresentNullableString(
 
 function requireConfig(value: unknown): ClientConfig {
   if (!isRecord(value)) throw new TypeError('config must be an object.')
-  return {
-    serverTicket: requirePresentNullableString(value, 'serverTicket', 'config.serverTicket'),
-    serverNodeId: requirePresentNullableString(value, 'serverNodeId', 'config.serverNodeId'),
-    relayUrl: requirePresentNullableString(value, 'relayUrl', 'config.relayUrl'),
+  const ticket = requirePresentNullableString(value, 'ticket', 'config.ticket')
+  if (ticket !== null && ticket.trim().length === 0) {
+    throw new TypeError('config.ticket must not be blank.')
   }
+  return { ticket }
 }
 
 function requireAttachments(value: unknown): AttachmentPayload[] {
@@ -177,23 +177,18 @@ function requireDownloadState(value: unknown): DownloadState {
   ) {
     throw new TypeError('download size or progress is invalid.')
   }
-  const path = value.path
-  if (path !== undefined && path !== 'direct' && path !== 'relay') {
-    throw new TypeError('download.path is invalid.')
-  }
   const error = value.error
   if (error !== undefined && typeof error !== 'string') {
     throw new TypeError('download.error is invalid.')
   }
   return {
     id,
-    toolCallId: requireNonEmptyString(value.toolCallId, 'download.toolCallId'),
+    toolCallId: requireString(value.toolCallId ?? '', 'download.toolCallId'),
     name: requireNonEmptyString(value.name, 'download.name'),
     mime: requireNonEmptyString(value.mime, 'download.mime'),
     size,
     bytes,
     status: status as DownloadState['status'],
-    ...(path === undefined ? {} : { path }),
     ...(error === undefined ? {} : { error }),
   }
 }
@@ -309,8 +304,10 @@ const api: IpcApi = {
 
   renameSession: async (id: string, title: string) =>
     call<SessionSummary>('sessions_rename', {
-      sessionId: requireNonEmptyString(id, 'session id'),
-      title: requireSessionTitle(title),
+      payload: {
+        sessionId: requireNonEmptyString(id, 'session id'),
+        title: requireSessionTitle(title),
+      },
     }),
 
   deleteSession: async (id: string) =>

@@ -1,9 +1,8 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import {
-  ALPN_PROTOCOL,
-  HELLO_PROTOCOL_VERSION,
+  type ClientConfig,
+  type Identity,
   type UiResponseFrame,
-  type HelloFrame,
   type ServerFrame,
   type UiResponseType,
   type UiToolDisplay,
@@ -12,14 +11,9 @@ import {
 } from '@shared/protocol'
 
 describe('shared protocol types', () => {
-  it('exposes the ALPN-2 and hello protocol-3 constants', () => {
-    expect(ALPN_PROTOCOL).toBe('iroh-channel/2')
-    expect(HELLO_PROTOCOL_VERSION).toBe(3)
-    expectTypeOf<HelloFrame>().toEqualTypeOf<{
-      type: 'hello'
-      protocol: 3
-      commands?: true
-    }>()
+  it('models the Yggdrasil identity and ticket-only configuration', () => {
+    expectTypeOf<Identity>().toEqualTypeOf<{ address: string; publicKey: string }>()
+    expectTypeOf<ClientConfig>().toEqualTypeOf<{ ticket: string | null }>()
   })
 
   it('models optional UI tool metadata', () => {

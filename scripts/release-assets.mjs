@@ -4,14 +4,27 @@ import { basename, join, resolve } from 'node:path'
 import manifest from '../sidecar/manifest.json' with { type: 'json' }
 
 export const APP_NAME = 'hermes-ygg-app'
+export const UPDATER_REPOSITORY = 'Dima-Migunov/hermes-ygg-app'
 
+/**
+ * The single source of truth for release asset naming. `kind` is the Tauri
+ * bundle (or its updater signature / archive) and `arch` its published arch.
+ */
 export const RELEASE_ASSETS = Object.freeze([
   Object.freeze({ kind: 'exe', platform: 'win', arch: 'x64' }),
+  Object.freeze({ kind: 'exe.sig', platform: 'win', arch: 'x64' }),
   Object.freeze({ kind: 'dmg', platform: 'mac', arch: 'arm64' }),
+  Object.freeze({ kind: 'app.tar.gz', platform: 'mac', arch: 'arm64' }),
+  Object.freeze({ kind: 'app.tar.gz.sig', platform: 'mac', arch: 'arm64' }),
   Object.freeze({ kind: 'AppImage', platform: 'linux', arch: 'x86_64' }),
+  Object.freeze({ kind: 'AppImage.tar.gz', platform: 'linux', arch: 'x86_64' }),
+  Object.freeze({ kind: 'AppImage.tar.gz.sig', platform: 'linux', arch: 'x86_64' }),
   Object.freeze({ kind: 'AppImage', platform: 'linux', arch: 'arm64' }),
+  Object.freeze({ kind: 'AppImage.tar.gz', platform: 'linux', arch: 'arm64' }),
+  Object.freeze({ kind: 'AppImage.tar.gz.sig', platform: 'linux', arch: 'arm64' }),
   Object.freeze({ kind: 'deb', platform: 'linux', arch: 'amd64' }),
   Object.freeze({ kind: 'deb', platform: 'linux', arch: 'arm64' }),
+  Object.freeze({ kind: 'json', platform: 'all', arch: 'all' }),
 ])
 
 export const EXTRA_ASSETS = Object.freeze([
@@ -20,7 +33,25 @@ export const EXTRA_ASSETS = Object.freeze([
   'YGGSTACK-NOTICE.txt',
 ])
 
+const UPDATER_PLATFORMS = Object.freeze([
+  { target: 'windows-x86_64', kind: 'exe', arch: 'x64', signature: 'exe.sig' },
+  { target: 'darwin-aarch64', kind: 'app.tar.gz', arch: 'arm64', signature: 'app.tar.gz.sig' },
+  {
+    target: 'linux-x86_64',
+    kind: 'AppImage.tar.gz',
+    arch: 'x86_64',
+    signature: 'AppImage.tar.gz.sig',
+  },
+  {
+    target: 'linux-aarch64',
+    kind: 'AppImage.tar.gz',
+    arch: 'arm64',
+    signature: 'AppImage.tar.gz.sig',
+  },
+])
+
 export function publishedName({ kind, version, arch }) {
+  if (kind === 'json') return 'latest.json'
   const asset = RELEASE_ASSETS.find((entry) => entry.kind === kind && entry.arch === arch)
   if (!asset) throw new Error(`Unsupported release asset: ${kind}/${arch}`)
   return `${APP_NAME}-${version}-${asset.platform}-${asset.arch}.${kind}`
@@ -33,27 +64,31 @@ export function expectedAssetNames(version) {
   ].sort()
 }
 
+const ASSET_SUFFIXES = [
+  ['app.tar.gz.sig', { kind: 'app.tar.gz.sig', platform: 'mac', arch: 'arm64' }],
+  ['app.tar.gz', { kind: 'app.tar.gz', platform: 'mac', arch: 'arm64' }],
+  ['AppImage.tar.gz.sig', { kind: 'AppImage.tar.gz.sig', platform: 'linux' }],
+  ['AppImage.tar.gz', { kind: 'AppImage.tar.gz', platform: 'linux' }],
+  ['.exe.sig', { kind: 'exe.sig', platform: 'win', arch: 'x64' }],
+  ['.exe', { kind: 'exe', platform: 'win', arch: 'x64' }],
+  ['.dmg', { kind: 'dmg', platform: 'mac', arch: 'arm64' }],
+  ['.AppImage', { kind: 'AppImage', platform: 'linux' }],
+  ['.deb', { kind: 'deb', platform: 'linux' }],
+]
+
 function classify(name) {
+  if (name === 'latest.json') return { kind: 'json', platform: 'all', arch: 'all' }
+  const match = ASSET_SUFFIXES.find(([suffix]) => name.endsWith(suffix))
+  if (!match) return null
+  const [, asset] = match
   const lower = name.toLowerCase()
-  if (name.endsWith('.exe') && lower.includes('setup')) {
-    return { kind: 'exe', platform: 'win', arch: 'x64' }
+  if (asset.kind === 'deb') {
+    return { ...asset, arch: /aarch64|arm64/.test(lower) ? 'arm64' : 'amd64' }
   }
-  if (name.endsWith('.dmg')) return { kind: 'dmg', platform: 'mac', arch: 'arm64' }
-  if (name.endsWith('.AppImage')) {
-    return {
-      kind: 'AppImage',
-      platform: 'linux',
-      arch: /aarch64|arm64/.test(lower) ? 'arm64' : 'x86_64',
-    }
+  if (asset.platform === 'linux') {
+    return { ...asset, arch: /aarch64|arm64/.test(lower) ? 'arm64' : 'x86_64' }
   }
-  if (name.endsWith('.deb')) {
-    return {
-      kind: 'deb',
-      platform: 'linux',
-      arch: /arm64|aarch64/.test(lower) ? 'arm64' : 'amd64',
-    }
-  }
-  return null
+  return asset
 }
 
 async function listFiles(directory) {
@@ -87,6 +122,48 @@ export function yggstackNotice() {
   return `${lines.join('\n')}\n`
 }
 
+/** Writes the signed update manifest Tauri's updater reads from the latest release. */
+export async function writeUpdaterManifest({
+  directory,
+  version,
+  repository = process.env.GITHUB_REPOSITORY || UPDATER_REPOSITORY,
+  pubDate = new Date().toISOString(),
+}) {
+  if (typeof version !== 'string' || version.length === 0) {
+    throw new Error('A version is required.')
+  }
+
+  const base = `https://github.com/${repository}/releases/download/v${version}`
+  const platforms = {}
+  for (const entry of UPDATER_PLATFORMS) {
+    const signatureName = publishedName({
+      kind: entry.signature,
+      version,
+      arch: entry.arch,
+    })
+    let signature
+    try {
+      signature = (await readFile(join(directory, signatureName), 'utf8')).trim()
+    } catch {
+      throw new Error(`Missing updater signature for ${entry.target}: ${signatureName}`)
+    }
+    if (signature.length === 0) {
+      throw new Error(`Empty updater signature for ${entry.target}: ${signatureName}`)
+    }
+    platforms[entry.target] = {
+      signature,
+      url: `${base}/${publishedName({ kind: entry.kind, version, arch: entry.arch })}`,
+    }
+  }
+
+  const updaterManifest = { version, pub_date: pubDate, platforms }
+  await writeFile(
+    join(directory, 'latest.json'),
+    `${JSON.stringify(updaterManifest, null, 2)}\n`,
+  )
+  return updaterManifest
+}
+
 export async function collectAssets({
   inputDirs,
   outputDir,
@@ -102,31 +179,34 @@ export async function collectAssets({
   await mkdir(outputDir, { recursive: true })
 
   const seen = new Set()
-  const checksums = []
   for (const inputDir of inputDirs) {
     for (const path of await listFiles(inputDir)) {
-      const name = basename(path)
-      const classified = classify(name)
-      if (!classified) continue
+      const classified = classify(basename(path))
+      if (!classified || classified.kind === 'json') continue
       const key = `${classified.platform}:${classified.arch}:${classified.kind}`
       if (seen.has(key)) {
         throw new Error(`More than one ${classified.kind} was found for ${key}.`)
       }
       seen.add(key)
-      const destination = join(outputDir, publishedName({ ...classified, version }))
-      await copyFile(path, destination)
-      checksums.push(`${await sha256(destination)}  ${basename(destination)}`)
+      await copyFile(path, join(outputDir, publishedName({ ...classified, version })))
     }
   }
 
   for (const asset of RELEASE_ASSETS) {
+    if (asset.kind === 'json') continue
     if (!seen.has(`${asset.platform}:${asset.arch}:${asset.kind}`)) {
       throw new Error(`Missing ${asset.platform}/${asset.arch} ${asset.kind} artifact.`)
     }
   }
 
+  await writeUpdaterManifest({ directory: outputDir, version })
   await copyFile(licensePath, join(outputDir, 'LICENSE-yggdrasil.txt'))
   await writeFile(join(outputDir, 'YGGSTACK-NOTICE.txt'), yggstackNotice())
+
+  const checksums = []
+  for (const path of await listFiles(outputDir)) {
+    checksums.push(`${await sha256(path)}  ${basename(path)}`)
+  }
   await writeFile(
     join(outputDir, 'SHA256SUMS.txt'),
     `${[

@@ -4,6 +4,7 @@ import type {
   ClientConfig,
   ConnectionStatus,
   DownloadState,
+  Identity,
   ModelCatalog,
   PromptEvent,
   SessionDeletionResult,
@@ -35,7 +36,7 @@ export interface PromptResponse {
 }
 
 export interface IpcApi {
-  getIdentity(): Promise<{ nodeId: string }>
+  getIdentity(): Promise<Identity>
   getConfig(): Promise<ClientConfig>
   saveConfig(config: ClientConfig): Promise<ClientConfig>
   getConnectionStatus(): Promise<ConnectionStatus>

@@ -27,9 +27,8 @@ describe('tauri configuration', () => {
     expect(config.bundle.resources).toContain('../sidecar/LICENSE-yggdrasil.txt')
   })
 
-  it('ships and configures no updater or Android surface', () => {
+  it('ships no Android surface yet', () => {
     const text = read('src-tauri/tauri.conf.json')
-    expect(text).not.toContain('updater')
     expect(text).not.toContain('android')
     expect(config.bundle.targets).toEqual(['deb', 'appimage', 'nsis', 'dmg', 'app'])
   })
@@ -42,7 +41,7 @@ describe('cargo manifest', () => {
     expect(cargo).toContain('ed25519-dalek')
     expect(cargo).toContain('sha2')
     expect(cargo).not.toMatch(/iroh/)
-    expect(cargo).not.toMatch(/updater/)
-    expect(cargo).not.toMatch(/android/)
+    expect(cargo).toContain('tauri-plugin-updater')
+    expect(cargo).not.toContain('tauri-plugin-android')
   })
 })

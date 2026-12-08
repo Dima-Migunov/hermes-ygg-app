@@ -1,6 +1,6 @@
 import { useRef, type KeyboardEvent, type RefObject } from 'react'
 import type { ConnectionStatus, SessionDeletionResult, SessionSummary } from '@shared/protocol'
-import brandBanner from '../assets/hermes-iroh-banner.png'
+import brandBanner from '../assets/hermes-ygg-banner.svg'
 import { connectionStatusLabel } from '../connection'
 import { cyclePreference, THEME_LABELS, useTheme, type ThemePreference } from '../theme'
 import { SessionList } from './SessionList'
@@ -159,7 +159,7 @@ export function Sidebar({
             className="brand-banner-wrap"
             aria-hidden={expanded ? undefined : true}
           >
-            <img className="brand-banner" src={brandBanner} alt="Hermes Iroh" />
+            <img className="brand-banner" src={brandBanner} alt="Hermes Ygg" />
             {version ? (
               <span className="brand-version" title={`Version ${version}`}>
                 {version}

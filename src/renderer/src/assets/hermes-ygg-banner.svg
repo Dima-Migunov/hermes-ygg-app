@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="82" viewBox="0 0 300 82" role="img" aria-label="Hermes Ygg">
+  <rect x="0" y="0" width="300" height="82" fill="#f5c51b"/>
+  <rect x="1.5" y="1.5" width="297" height="79" fill="none" stroke="#0b0b0b" stroke-width="3"/>
+  <g fill="none" stroke="#0b0b0b" stroke-width="2.5" stroke-linecap="square">
+    <path d="M20 20 h8 M20 20 v8"/>
+    <path d="M70 20 h-8 M70 20 v8"/>
+    <path d="M20 62 h8 M20 62 v-8"/>
+    <path d="M70 62 h-8 M70 62 v-8"/>
+  </g>
+  <g fill="none" stroke="#0b0b0b" stroke-width="2.5" stroke-linejoin="round">
+    <path d="M45 22 l16 9 v18 l-16 9 -16 -9 v-18 z"/>
+    <path d="M45 31 l8 4.5 v9 l-8 4.5 -8 -4.5 v-9 z"/>
+    <path d="M45 31 v18 M37 35.5 l16 9 M53 35.5 l-16 9"/>
+  </g>
+  <text x="92" y="36" font-family="Arial Black, Impact, Helvetica, sans-serif" font-size="30" font-weight="900" letter-spacing="1" fill="#0b0b0b">HERMES</text>
+  <text x="92" y="70" font-family="Arial Black, Impact, Helvetica, sans-serif" font-size="34" font-weight="900" letter-spacing="7" fill="#0b0b0b">YGG</text>
+  <g fill="#0b0b0b">
+    <rect x="238" y="50" width="4" height="18"/>
+    <rect x="246" y="50" width="4" height="18"/>
+    <rect x="254" y="50" width="4" height="18"/>
+    <rect x="262" y="50" width="4" height="18"/>
+    <rect x="270" y="50" width="4" height="18"/>
+    <rect x="278" y="50" width="4" height="18"/>
+  </g>
+  <path d="M238 45 h44" stroke="#0b0b0b" stroke-width="3"/>
+</svg>

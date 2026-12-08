@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
 import type {
   ClientConfig,
+  ConnectionStatus,
   DownloadState,
   SessionDeletionResult,
 } from '@shared/protocol'
@@ -48,6 +49,7 @@ export function useChatController(): ChatController {
   const pickerSeq = useRef(0)
   const modelSwitchSeq = useRef(0)
   const bootstrapSeq = useRef(0)
+  const latestStatus = useRef<ConnectionStatus | null>(null)
   const deletedDuringBootstrap = useRef(new Set<string>())
 
   const nextModelFetch = (sessionId: string): number => {
@@ -105,6 +107,7 @@ export function useChatController(): ChatController {
     }
 
     const unsubscribeStatus = api.onConnectionStatus((status) => {
+      latestStatus.current = status
       bootstrapSeq.current += 1
       dispatch({ type: 'connection/set', status })
     })
@@ -158,15 +161,14 @@ export function useChatController(): ChatController {
         (session) => !deletedDuringBootstrap.current.has(session.id),
       )
       const fetchedNotices = notices.status === 'fulfilled' ? notices.value : []
-      const identityNodeId =
-        identity.status === 'fulfilled' ? identity.value.nodeId : null
+      const fetchedIdentity = identity.status === 'fulfilled' ? identity.value : null
       const fetchedConfig = config.status === 'fulfilled' ? config.value : null
       if (snapshot.status === 'rejected') {
         // Read-only startup (for example an unreadable index) has no active session,
         // but its recovery notice must still reach the UI.
         dispatch({
           type: 'bootstrap/deferred',
-          identityNodeId,
+          identity: fetchedIdentity,
           config: fetchedConfig,
           sessions: fetchedSessions,
           notices: fetchedNotices,
@@ -180,17 +182,22 @@ export function useChatController(): ChatController {
         // the startup metadata that does not override newer UI state.
         dispatch({
           type: 'bootstrap/deferred',
-          identityNodeId,
+          identity: fetchedIdentity,
           config: fetchedConfig,
           sessions: fetchedSessions,
           notices: fetchedNotices,
         })
         return
       }
-      const confirmedConnection = superseded ? current.connection : fetchedConnection
+      // The sidecar can finish starting while bootstrap reads are in flight.
+      // Prefer the newest event, then a fresh read, so a missed or lagging
+      // status never leaves the UI showing "Disconnected" on a live transport.
+      const latest =
+        latestStatus.current ?? (await api.getConnectionStatus().catch(() => null))
+      const confirmedConnection = latest ?? fetchedConnection
       dispatch({
         type: 'bootstrap',
-        identityNodeId,
+        identity: fetchedIdentity,
         config: fetchedConfig,
         connection: confirmedConnection,
         sessions: fetchedSessions,

@@ -157,8 +157,8 @@ beforeEach(() => {
     },
   )
   const snapshot: SessionSnapshot = { session: sessionA, messages: [] }
-  api.getIdentity.mockResolvedValue({ nodeId: 'client-node' })
-  api.getConfig.mockResolvedValue({ serverTicket: null, serverNodeId: null, relayUrl: null })
+  api.getIdentity.mockResolvedValue({ address: 'client-address', publicKey: 'client-key' })
+  api.getConfig.mockResolvedValue({ ticket: null })
   api.getConnectionStatus.mockResolvedValue({ state: 'connected' } satisfies ConnectionStatus)
   api.listSessions.mockResolvedValue([sessionA, sessionB])
   api.getActiveSession.mockResolvedValue(snapshot)

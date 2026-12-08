@@ -40,6 +40,26 @@ pub enum MessageStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StoredAttachment {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredFileRef {
+    pub id: String,
+    pub tool_call_id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StoredMessage {
     pub id: String,
     pub role: MessageRole,
@@ -54,6 +74,10 @@ pub struct StoredMessage {
     pub tool_calls: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_state: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<StoredAttachment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<StoredFileRef>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +197,10 @@ impl SessionStore {
             };
             let path = entry.path();
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            // The index is a JSON file too, but it is not a chat document.
+            if path == index_path(&inner.directory) {
                 continue;
             }
             let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
@@ -373,6 +401,7 @@ impl SessionStore {
         &self,
         session_id: &str,
         text: &str,
+        attachments: &[StoredAttachment],
     ) -> Result<StoredMessage, AppError> {
         validate_id(session_id)?;
         let mut inner = self.lock();
@@ -396,8 +425,12 @@ impl SessionStore {
             metadata: None,
             tool_calls: None,
             ui_state: None,
+            attachments: (!attachments.is_empty()).then(|| attachments.to_vec()),
+            files: None,
         };
-        if document.prompt_history.last().map(String::as_str) != Some(text) {
+        if !text.trim().is_empty()
+            && document.prompt_history.last().map(String::as_str) != Some(text)
+        {
             document.prompt_history.push(text.to_owned());
             if document.prompt_history.len() > PROMPT_HISTORY_LIMIT {
                 let excess = document.prompt_history.len() - PROMPT_HISTORY_LIMIT;
@@ -431,6 +464,8 @@ impl SessionStore {
             metadata: None,
             tool_calls: None,
             ui_state: None,
+            attachments: None,
+            files: None,
         };
         document.messages.push(message.clone());
         document.updated_at = timestamp;
@@ -502,6 +537,22 @@ impl SessionStore {
                 return;
             }
             message.tool_calls = Some(candidate);
+        })
+    }
+
+    /// Appends one file offer to an assistant message, deduplicated by id.
+    pub fn append_file_ref(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        file: StoredFileRef,
+    ) -> Result<(), AppError> {
+        self.update_message(session_id, message_id, |message| {
+            let files = message.files.get_or_insert_with(Vec::new);
+            if files.len() >= 100 || files.iter().any(|entry| entry.id == file.id) {
+                return;
+            }
+            files.push(file);
         })
     }
 
@@ -865,7 +916,7 @@ mod tests {
         store.initialize().expect("init");
         let session = store.create().expect("create");
         let user = store
-            .append_user_message(&session.id, "  Hello   Yggdrasil  ")
+            .append_user_message(&session.id, "  Hello   Yggdrasil  ", &[])
             .expect("user");
         assert_eq!(user.content, "  Hello   Yggdrasil  ");
         let assistant = store
@@ -1015,12 +1066,18 @@ mod tests {
         let store = SessionStore::new(dir.path());
         store.initialize().expect("init");
         let session = store.create().expect("create");
-        store.append_user_message(&session.id, "one").expect("one");
-        store.append_user_message(&session.id, "two").expect("two");
-        store.append_user_message(&session.id, "two").expect("dup");
+        store
+            .append_user_message(&session.id, "one", &[])
+            .expect("one");
+        store
+            .append_user_message(&session.id, "two", &[])
+            .expect("two");
+        store
+            .append_user_message(&session.id, "two", &[])
+            .expect("dup");
         for index in 0..PROMPT_HISTORY_LIMIT + 5 {
             store
-                .append_user_message(&session.id, &format!("prompt {index}"))
+                .append_user_message(&session.id, &format!("prompt {index}"), &[])
                 .expect("bound");
         }
 
@@ -1042,7 +1099,7 @@ mod tests {
         let renamed = store.rename(&session.id, "  Project X  ").expect("rename");
         assert_eq!(renamed.title, "Project X");
         store
-            .append_user_message(&session.id, "hello there")
+            .append_user_message(&session.id, "hello there", &[])
             .expect("append");
         assert_eq!(
             store.get(&session.id).expect("snapshot").session.title,
@@ -1062,10 +1119,10 @@ mod tests {
         let first = store.list()[0].id.clone();
         let second = store.create().expect("create").id;
         store
-            .append_user_message(&first, "older")
+            .append_user_message(&first, "older", &[])
             .expect("append first");
         store
-            .append_user_message(&second, "newer")
+            .append_user_message(&second, "newer", &[])
             .expect("append second");
 
         let active = store.delete(&second).expect("delete");
@@ -1145,6 +1202,22 @@ mod tests {
             .warnings()
             .iter()
             .any(|warning| warning.contains("index")));
+    }
+
+    #[test]
+    fn does_not_warn_about_the_index_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        atomic_file::write_private(
+            &index_path(dir.path()),
+            br#"{"version":1,"activeSessionId":null,"sessions":[]}"#,
+        )
+        .expect("write index");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        assert!(!store
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("saved chat")));
     }
 
     #[test]

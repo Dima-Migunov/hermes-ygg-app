@@ -93,8 +93,7 @@ describe('renderer bridge', () => {
     await bridge.deleteSession('session-1')
 
     expect(vi.mocked(invoke)).toHaveBeenNthCalledWith(1, 'sessions_rename', {
-      sessionId: 'session-1',
-      title: 'Renamed session',
+      payload: { sessionId: 'session-1', title: 'Renamed session' },
     })
     expect(vi.mocked(invoke)).toHaveBeenNthCalledWith(2, 'sessions_delete', {
       sessionId: 'session-1',
@@ -163,7 +162,7 @@ describe('renderer bridge', () => {
     vi.mocked(invoke).mockClear()
 
     await expect(
-      bridge.saveConfig({ serverTicket: 3 } as unknown as Parameters<typeof bridge.saveConfig>[0]),
+      bridge.saveConfig({ ticket: 3 } as unknown as Parameters<typeof bridge.saveConfig>[0]),
     ).rejects.toBeInstanceOf(TypeError)
     await expect(
       bridge.saveConfig({} as unknown as Parameters<typeof bridge.saveConfig>[0]),
@@ -173,11 +172,35 @@ describe('renderer bridge', () => {
 
   it('dispatches a valid configuration as the payload argument', async () => {
     vi.mocked(invoke).mockResolvedValue({ ok: true })
-    const config = { serverTicket: 'ticket-value', serverNodeId: null, relayUrl: null }
+    const config = { ticket: 'ticket-value' }
 
     await bridge.saveConfig(config)
 
     expect(vi.mocked(invoke)).toHaveBeenCalledWith('config_save', { payload: config })
+  })
+
+  it('accepts a download state without a tool call id', async () => {
+    let handler: ((event: { payload: unknown }) => void) | undefined
+    vi.mocked(listen).mockImplementation(((_event: string, callback: (event: { payload: unknown }) => void) => {
+      handler = callback
+      return Promise.resolve(() => undefined)
+    }) as unknown as typeof listen)
+    const received: Array<{ toolCallId: string; status: string }> = []
+    bridge.onDownloadState((state) => received.push({ toolCallId: state.toolCallId, status: state.status }))
+
+    handler?.({
+      payload: {
+        id: 'file-1',
+        toolCallId: '',
+        name: 'report.txt',
+        mime: 'text/plain',
+        size: 3,
+        bytes: 0,
+        status: 'offered',
+      },
+    })
+
+    expect(received).toEqual([{ toolCallId: '', status: 'offered' }])
   })
 
   it('converts a structured command error into an Error with a code', async () => {
@@ -309,7 +332,7 @@ describe('renderer bridge', () => {
       phase: 'available',
       currentVersion: '0.14.0',
       version: '0.15.0',
-      releaseUrl: 'https://github.com/Dima-Migunov/hermes-iroh-app/releases/latest',
+      releaseUrl: 'https://github.com/Dima-Migunov/hermes-ygg-app/releases/latest',
     }
     vi.mocked(invoke).mockResolvedValueOnce(available)
     await expect(bridge.checkForUpdate()).resolves.toEqual(available)

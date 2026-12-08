@@ -21,6 +21,9 @@ struct Inner {
     local_port: Option<u16>,
     ticket: Option<Ticket>,
     backoff: Duration,
+    rtt_ms: Option<u64>,
+    capabilities: crate::protocol::Capabilities,
+    capabilities_probed: bool,
 }
 
 pub struct SidecarManager {
@@ -55,6 +58,9 @@ impl SidecarManager {
                 local_port: None,
                 ticket: None,
                 backoff: Duration::from_millis(500),
+                rtt_ms: None,
+                capabilities: crate::protocol::Capabilities::default(),
+                capabilities_probed: false,
             }),
             status,
             verifier: Arc::new(crate::sidecar::install::verify_bundled),
@@ -89,7 +95,9 @@ impl SidecarManager {
 
     pub async fn status(&self) -> ConnectionStatus {
         let inner = self.inner.lock().await;
-        if inner.local_port.is_some() {
+        if let Some(rtt_ms) = inner.rtt_ms {
+            ConnectionStatus::connected_with_rtt(rtt_ms)
+        } else if inner.local_port.is_some() {
             ConnectionStatus::connected()
         } else {
             ConnectionStatus::disconnected()
@@ -98,6 +106,39 @@ impl SidecarManager {
 
     pub async fn local_port(&self) -> Option<u16> {
         self.inner.lock().await.local_port
+    }
+
+    pub async fn capabilities(&self) -> crate::protocol::Capabilities {
+        let (port, probed) = {
+            let inner = self.inner.lock().await;
+            (inner.local_port, inner.capabilities_probed)
+        };
+        let Some(port) = port else {
+            return crate::protocol::Capabilities::default();
+        };
+        if probed {
+            return self.inner.lock().await.capabilities;
+        }
+        // A cold Yggdrasil route can miss the start-up probe; retry lazily so
+        // attachments and catalogs recover without a reconnect.
+        if let Ok(info) = crate::client::probe_handshake(
+            port,
+            &self.identity,
+            crate::client::ExchangeTimeouts {
+                handshake: Duration::from_secs(5),
+                turn: Duration::from_secs(5),
+            },
+        )
+        .await
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.local_port == Some(port) {
+                inner.rtt_ms = Some(info.rtt_ms);
+                inner.capabilities = info.capabilities;
+                inner.capabilities_probed = true;
+            }
+        }
+        self.inner.lock().await.capabilities
     }
 
     /// (Re)starts one sidecar process, optionally adding the local TCP mapping.
@@ -141,8 +182,32 @@ impl SidecarManager {
                 self.emit(ConnectionStatus::error(error.message.clone()));
                 return Err(error);
             }
-            self.emit(ConnectionStatus::connected());
-            return Ok(ConnectionStatus::connected());
+            // Bounded so an offline peer delays connect by at most two seconds.
+            let probe = crate::client::probe_handshake(
+                port,
+                &self.identity,
+                crate::client::ExchangeTimeouts {
+                    handshake: Duration::from_secs(2),
+                    turn: Duration::from_secs(2),
+                },
+            )
+            .await;
+            let status = match probe {
+                Ok(info) => {
+                    inner.rtt_ms = Some(info.rtt_ms);
+                    inner.capabilities = info.capabilities;
+                    inner.capabilities_probed = true;
+                    ConnectionStatus::connected_with_rtt(info.rtt_ms)
+                }
+                Err(_) => {
+                    inner.rtt_ms = None;
+                    inner.capabilities = crate::protocol::Capabilities::default();
+                    inner.capabilities_probed = false;
+                    ConnectionStatus::connected()
+                }
+            };
+            self.emit(status.clone());
+            return Ok(status);
         }
 
         // No ticket: keep the node running (it may join peers) but report
@@ -151,6 +216,9 @@ impl SidecarManager {
         if let Some(child) = inner.child.as_mut() {
             if let Ok(Some(code)) = child.try_wait() {
                 inner.child = None;
+                inner.rtt_ms = None;
+                inner.capabilities = crate::protocol::Capabilities::default();
+                inner.capabilities_probed = false;
                 let error =
                     AppError::sidecar(format!("yggstack exited during startup (status {code})."));
                 self.emit(ConnectionStatus::error(error.message.clone()));
@@ -206,6 +274,9 @@ impl SidecarManager {
                 if exited {
                     inner.child = None;
                     inner.local_port = None;
+                    inner.rtt_ms = None;
+                    inner.capabilities = crate::protocol::Capabilities::default();
+                    inner.capabilities_probed = false;
                     let backoff = inner.backoff;
                     inner.backoff = (inner.backoff * 2).min(self.backoff_max);
                     (true, inner.ticket.clone(), backoff)
@@ -241,6 +312,9 @@ impl SidecarManager {
         stop_child(&mut inner).await;
         inner.local_port = None;
         inner.ticket = None;
+        inner.rtt_ms = None;
+        inner.capabilities = crate::protocol::Capabilities::default();
+        inner.capabilities_probed = false;
         self.emit(ConnectionStatus::disconnected());
     }
 }

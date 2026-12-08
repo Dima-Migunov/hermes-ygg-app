@@ -25,7 +25,8 @@ describe('CI workflows', () => {
     expect(release).toContain('tag')
     expect(release).toContain('package.json')
     expect(release).not.toContain('android')
-    expect(release).not.toContain('updater')
+    expect(release).toContain('TAURI_SIGNING_PRIVATE_KEY')
+    expect(release).toContain('updater signing material')
   })
 
   it('builds the four supported desktop targets', () => {

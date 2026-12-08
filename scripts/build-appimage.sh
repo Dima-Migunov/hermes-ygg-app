@@ -120,3 +120,11 @@ trap 'rm -rf "$appdir" "$temporary_output"' EXIT
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$image_arch" "$tool" "$appdir" "$temporary_output"
 mv "$temporary_output" "$output"
 echo "Built $output ($(stat -c '%s' "$output") bytes)"
+
+# Tauri's updater downloads the AppImage inside a tar.gz signed with the release key.
+archive="$output.tar.gz"
+tar -C "$(dirname "$output")" -czf "$archive" "$(basename "$output")"
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+  npx tauri signer sign "$archive" --app-version "$version"
+fi
+echo "Built $archive"

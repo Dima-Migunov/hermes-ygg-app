@@ -319,7 +319,7 @@ export default function App() {
 
         {activeView === 'settings' ? (
           <SettingsPage
-            identityNodeId={state.identityNodeId}
+            identity={state.identity}
             config={state.config}
             status={state.connection}
             onSaveConnect={chat.saveAndConnect}

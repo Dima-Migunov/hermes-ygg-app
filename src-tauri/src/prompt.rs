@@ -3,14 +3,17 @@ use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
+use crate::attachments::DecodedAttachment;
 use crate::client::{
-    run_exchange, run_exchange_with_control, ui_response_channel, UiResponse, UiResponseSender,
+    run_exchange, run_exchange_full, ui_response_channel, PendingAttachment, UiResponse,
+    UiResponseSender,
 };
+use crate::downloads::DownloadManager;
 use crate::errors::{AppError, ErrorCode};
 use crate::events::{EventSink, PromptEvent};
 use crate::identity::Identity;
 use crate::protocol::{is_valid_session_id, ServerFrame};
-use crate::sessions::SessionStore;
+use crate::sessions::{SessionStore, StoredAttachment, StoredFileRef};
 use crate::sidecar::manager::SidecarManager;
 
 const PROMPT_TEXT_LIMIT: usize = 200_000;
@@ -19,9 +22,11 @@ pub struct PromptCoordinator {
     identity: Identity,
     sidecar: Arc<SidecarManager>,
     sessions: SessionStore,
+    downloads: Arc<DownloadManager>,
     events: Arc<dyn EventSink>,
     busy: AtomicBool,
     in_flight: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    active_turn: Mutex<Option<(String, String)>>,
     ui_control: Mutex<Option<UiResponseSender>>,
 }
 
@@ -30,15 +35,18 @@ impl PromptCoordinator {
         identity: Identity,
         sidecar: Arc<SidecarManager>,
         sessions: SessionStore,
+        downloads: Arc<DownloadManager>,
         events: Arc<dyn EventSink>,
     ) -> Self {
         Self {
             identity,
             sidecar,
             sessions,
+            downloads,
             events,
             busy: AtomicBool::new(false),
             in_flight: Mutex::new(None),
+            active_turn: Mutex::new(None),
             ui_control: Mutex::new(None),
         }
     }
@@ -52,12 +60,13 @@ impl PromptCoordinator {
         self: &Arc<Self>,
         session_id: &str,
         text: &str,
+        attachments: Vec<DecodedAttachment>,
     ) -> Result<String, AppError> {
         if !is_valid_session_id(session_id) {
             return Err(AppError::configuration("Invalid session id."));
         }
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && attachments.is_empty() {
             return Err(AppError::configuration("The prompt cannot be empty."));
         }
         if text.chars().count() > PROMPT_TEXT_LIMIT {
@@ -84,14 +93,30 @@ impl PromptCoordinator {
             ));
         };
 
-        let user = match self.sessions.append_user_message(session_id, text) {
-            Ok(message) => message,
-            Err(error) => {
+        for attachment in &attachments {
+            if let Err(error) =
+                self.sessions
+                    .save_attachment(session_id, &attachment.meta.id, &attachment.bytes)
+            {
                 finish();
                 return Err(error);
             }
-        };
-        let _ = user;
+        }
+
+        let stored: Vec<StoredAttachment> = attachments
+            .iter()
+            .map(|attachment| StoredAttachment {
+                id: attachment.meta.id.clone(),
+                kind: attachment.kind.clone(),
+                name: attachment.meta.name.clone(),
+                mime: attachment.meta.mime.clone(),
+                size: attachment.meta.size,
+            })
+            .collect();
+        if let Err(error) = self.sessions.append_user_message(session_id, text, &stored) {
+            finish();
+            return Err(error);
+        }
         let assistant = match self.sessions.begin_assistant_message(session_id) {
             Ok(message) => message,
             Err(error) => {
@@ -101,12 +126,25 @@ impl PromptCoordinator {
         };
         self.events.history_changed();
 
+        let pending: Vec<PendingAttachment> = attachments
+            .into_iter()
+            .map(|attachment| PendingAttachment {
+                id: attachment.meta.id,
+                name: attachment.meta.name,
+                mime: attachment.meta.mime,
+                size: attachment.meta.size,
+                data: attachment.bytes,
+            })
+            .collect();
+
         let request_id = Uuid::new_v4().to_string();
+        self.set_active_turn(&request_id, session_id);
         let response_request_id = request_id.clone();
         let session_id = session_id.to_owned();
         let text = text.to_owned();
         let identity = self.identity.clone();
         let sessions = self.sessions.clone();
+        let downloads = Arc::clone(&self.downloads);
         let events = Arc::clone(&self.events);
         let coordinator = Arc::clone(self);
         let assistant_id = assistant.id.clone();
@@ -123,14 +161,17 @@ impl PromptCoordinator {
             let request_for_callback = request_id.clone();
             let session_for_callback = session_id.clone();
             let sessions_for_callback = sessions.clone();
+            let downloads_for_callback = Arc::clone(&downloads);
             let events_for_callback = Arc::clone(&events);
+            let mut tool_index = 0usize;
 
-            let result = run_exchange_with_control(
+            let result = run_exchange_full(
                 local_port,
                 &identity,
                 &session_id,
                 &text,
                 crate::client::ExchangeTimeouts::default(),
+                &pending,
                 move |frame| match frame {
                     ServerFrame::Start { .. } => {
                         events_for_callback.prompt_event(PromptEvent::Start {
@@ -151,7 +192,7 @@ impl PromptCoordinator {
                     }
                     ServerFrame::Done { metadata } => {
                         terminal_for_callback.store(true, Ordering::SeqCst);
-                        if let Some(metadata) = metadata {
+                        if let Some(metadata) = metadata.clone() {
                             let _ = sessions_for_callback.set_message_metadata(
                                 &session_for_callback,
                                 &assistant_for_callback,
@@ -163,6 +204,7 @@ impl PromptCoordinator {
                         events_for_callback.prompt_event(PromptEvent::Done {
                             request_id: request_for_callback.clone(),
                             session_id: session_for_callback.clone(),
+                            metadata,
                         });
                     }
                     ServerFrame::Error { message } => {
@@ -188,8 +230,66 @@ impl PromptCoordinator {
                                 value,
                             );
                         }
+                        let line_index = tool_index;
+                        tool_index += 1;
+                        events_for_callback.prompt_event(PromptEvent::Tool {
+                            request_id: request_for_callback.clone(),
+                            session_id: session_for_callback.clone(),
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            truncated: call.truncated,
+                            line_index,
+                            content_offset: None,
+                            mode: call.mode.clone(),
+                            title: call.title.clone(),
+                            display: call.display.clone(),
+                            ui_request_id: call.request_id.clone(),
+                        });
                     }
-                    _ => {}
+                    ServerFrame::ToolWait(control) => {
+                        events_for_callback.prompt_event(PromptEvent::ToolWait {
+                            request_id: request_for_callback.clone(),
+                            session_id: session_for_callback.clone(),
+                            ui_request_id: control.request_id,
+                            tool_call_id: control.tool_call_id,
+                            response_type: response_type_for(&control.mode),
+                        });
+                    }
+                    ServerFrame::ToolResult(control) => {
+                        events_for_callback.prompt_event(PromptEvent::ToolResult {
+                            request_id: request_for_callback.clone(),
+                            session_id: session_for_callback.clone(),
+                            ui_request_id: control.request_id,
+                            tool_call_id: control.tool_call_id,
+                            result: None,
+                        });
+                    }
+                    ServerFrame::FileRef(offer) => {
+                        let stored = StoredFileRef {
+                            id: offer.id.clone(),
+                            tool_call_id: String::new(),
+                            name: offer.name.clone(),
+                            mime: offer.mime.clone(),
+                            size: offer.size,
+                        };
+                        let _ = sessions_for_callback.append_file_ref(
+                            &session_for_callback,
+                            &assistant_for_callback,
+                            stored,
+                        );
+                        downloads_for_callback.register_offer(offer.clone());
+                        events_for_callback.prompt_event(PromptEvent::FileRef {
+                            request_id: request_for_callback.clone(),
+                            session_id: session_for_callback.clone(),
+                            id: offer.id,
+                            tool_call_id: String::new(),
+                            name: offer.name,
+                            mime: offer.mime,
+                            size: offer.size,
+                        });
+                    }
+                    ServerFrame::Unknown => {}
                 },
                 Some(ui_responses),
             )
@@ -213,6 +313,7 @@ impl PromptCoordinator {
             }
 
             events.history_changed();
+            coordinator.clear_turn();
             coordinator.busy.store(false, Ordering::SeqCst);
             *coordinator
                 .ui_control
@@ -306,8 +407,15 @@ impl PromptCoordinator {
             .ui_control
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let turn = self.take_turn();
         self.sessions.interrupt_streaming();
         self.busy.store(false, Ordering::SeqCst);
+        if let Some((request_id, session_id)) = turn {
+            self.events.prompt_event(PromptEvent::Cancelled {
+                request_id,
+                session_id,
+            });
+        }
         self.events.history_changed();
         true
     }
@@ -355,5 +463,35 @@ impl PromptCoordinator {
         }
         self.sessions.interrupt_streaming();
         self.busy.store(false, Ordering::SeqCst);
+    }
+
+    fn set_active_turn(&self, request_id: &str, session_id: &str) {
+        *self
+            .active_turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((request_id.to_owned(), session_id.to_owned()));
+    }
+
+    fn clear_turn(&self) {
+        *self
+            .active_turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn take_turn(&self) -> Option<(String, String)> {
+        self.active_turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+fn response_type_for(mode: &str) -> String {
+    if mode == "render_spec" {
+        "spec_validation".to_owned()
+    } else {
+        "answer".to_owned()
     }
 }

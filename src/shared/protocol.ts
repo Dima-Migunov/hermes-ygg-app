@@ -12,9 +12,13 @@ export type ErrorCode =
   | 'internal'
 
 export interface ClientConfig {
-  serverTicket: string | null
-  serverNodeId: string | null
-  relayUrl: string | null
+  ticket: string | null
+}
+
+/** The local Yggdrasil identity the operator must allowlist on the host. */
+export interface Identity {
+  address: string
+  publicKey: string
 }
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'
@@ -26,18 +30,6 @@ export interface ConnectionStatus {
 }
 
 export type MessageStatus = 'complete' | 'streaming' | 'failed' | 'interrupted'
-
-/** ALPN bytes negotiated with the server (UTF-8 `iroh-channel/2`). */
-export const ALPN_PROTOCOL = 'iroh-channel/2'
-
-/** Hello probe protocol version (`{"type":"hello","protocol":3}`). */
-export const HELLO_PROTOCOL_VERSION = 3
-
-export interface HelloFrame {
-  type: 'hello'
-  protocol: typeof HELLO_PROTOCOL_VERSION
-  commands?: true
-}
 
 /** How a slash command consumes its arguments, as advertised by the gateway. */
 export type SlashCommandArgumentMode = 'options' | 'text' | 'mixed'
@@ -185,7 +177,7 @@ export interface AttachmentPayload extends StoredAttachment {
 /** One file offered by `serve_files`; tickets never reach the renderer. */
 export interface StoredFileRef {
   id: string
-  toolCallId: string
+  toolCallId?: string
   name: string
   mime: string
   size: number
@@ -211,7 +203,6 @@ export interface DownloadState {
   size: number
   bytes: number
   status: DownloadStatus
-  path?: 'direct' | 'relay'
   error?: string
 }
 

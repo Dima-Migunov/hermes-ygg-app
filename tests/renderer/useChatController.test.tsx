@@ -27,7 +27,7 @@ const sessionB: SessionSummary = {
   updatedAt: '2026-01-01T00:00:02.000Z',
 }
 
-const config: ClientConfig = { serverTicket: null, serverNodeId: null, relayUrl: null }
+const config: ClientConfig = { ticket: null }
 
 const catalogA: ModelCatalog = {
   providers: [
@@ -127,7 +127,7 @@ beforeEach(() => {
   noticeHandlers.length = 0
   statusHandlers.length = 0
 
-  api.getIdentity.mockResolvedValue({ nodeId: 'client-node' })
+  api.getIdentity.mockResolvedValue({ address: 'client-address', publicKey: 'client-key' })
   api.getConfig.mockResolvedValue(config)
   api.getConnectionStatus.mockResolvedValue({ state: 'connected' })
   api.listSessions.mockResolvedValue([sessionA, sessionB])
@@ -254,6 +254,23 @@ describe('useChatController bootstrap', () => {
       statusHandlers[0]?.({ state: 'connected' })
     })
     await act(async () => {
+      bootstrap.resolve(snapshotOf(sessionA))
+    })
+    await flush()
+
+    expect(controller.state.connection.state).toBe('connected')
+    expect(controller.state.activeSessionId).toBe('session-a')
+  })
+
+  it('keeps a status event that lands in the same batch as bootstrap', async () => {
+    api.getConnectionStatus.mockResolvedValue({ state: 'disconnected' })
+    const bootstrap = deferred<SessionSnapshot>()
+    api.getActiveSession.mockReturnValue(bootstrap.promise)
+    await mount()
+    expect(controller.state.connection.state).toBe('disconnected')
+
+    await act(async () => {
+      statusHandlers[0]?.({ state: 'connected' })
       bootstrap.resolve(snapshotOf(sessionA))
     })
     await flush()

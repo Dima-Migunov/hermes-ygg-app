@@ -36,6 +36,9 @@ jobs:
           - os: ubuntu-24.04-arm
             target: arm64
     runs-on: ${{ matrix.os }}
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - name: Read the pinned toolchain
@@ -56,6 +59,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
       - run: npm run tauri:check
+      - name: Require the updater signing material
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD must be configured before a release"
+            exit 1
+          fi
       - run: node scripts/fetch-yggstack.mjs
       - run: npm run package
       - name: Collect this runner's installers
@@ -64,10 +75,10 @@ jobs:
           mkdir -p artifacts
           cp release/* artifacts/ 2>/dev/null || true
           shopt -s nullglob
-          for dir in src-tauri/target/release/bundle/nsis src-tauri/target/release/bundle/dmg src-tauri/target/release/bundle/deb; do
-            cp "$dir"/* artifacts/ 2>/dev/null || true
+          for dir in src-tauri/target/release/bundle/*; do
+            [ -d "$dir" ] || continue
+            find "$dir" -maxdepth 2 -type f -exec cp {} artifacts/ \;
           done
-          cp release/*.AppImage artifacts/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
           name: installers-${{ matrix.os }}-${{ matrix.target }}

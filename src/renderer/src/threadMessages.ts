@@ -47,11 +47,17 @@ function storedFiles(value: unknown): StoredFileRef[] {
     if (!isRecord(item)) continue
     const { id, toolCallId, name, mime, size } = item
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id) || ids.has(id)) continue
-    if (typeof toolCallId !== 'string' || toolCallId.length === 0) continue
+    if (toolCallId !== undefined && typeof toolCallId !== 'string') continue
     if (typeof name !== 'string' || !isSafeAttachmentName(name)) continue
     if (typeof mime !== 'string' || !isValidAttachmentMime(mime)) continue
     if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) continue
-    files.push({ id, toolCallId, name, mime, size })
+    files.push({
+      id,
+      ...(typeof toolCallId === 'string' && toolCallId.length > 0 ? { toolCallId } : {}),
+      name,
+      mime,
+      size,
+    })
     ids.add(id)
   }
   return files

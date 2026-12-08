@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import type { ClientConfig } from '@shared/protocol'
+import type { ClientConfig, Identity } from '@shared/protocol'
 import { CopyButton } from './CopyButton'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 
 interface SettingsPanelProps {
-  identityNodeId: string | null
+  identity: Identity | null
   config: ClientConfig | null
   onSaveConnect: (config: ClientConfig) => Promise<ClientConfig>
   onCopy: (text: string) => Promise<void>
@@ -17,22 +17,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export function SettingsPanel({
-  identityNodeId,
-  config,
-  onSaveConnect,
-  onCopy,
-}: SettingsPanelProps) {
-  const [serverTicket, setServerTicket] = useState(config?.serverTicket ?? '')
-  const [serverNodeId, setServerNodeId] = useState(config?.serverNodeId ?? '')
-  const [relayUrl, setRelayUrl] = useState(config?.relayUrl ?? '')
+export function SettingsPanel({ identity, config, onSaveConnect, onCopy }: SettingsPanelProps) {
+  const [ticket, setTicket] = useState(config?.ticket ?? '')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    setServerTicket(config?.serverTicket ?? '')
-    setServerNodeId(config?.serverNodeId ?? '')
-    setRelayUrl(config?.relayUrl ?? '')
+    setTicket(config?.ticket ?? '')
   }, [config])
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
@@ -42,11 +33,7 @@ export function SettingsPanel({
     setError(null)
 
     try {
-      await onSaveConnect({
-        serverTicket: serverTicket.trim() ? serverTicket.trim() : null,
-        serverNodeId: serverNodeId.trim() ? serverNodeId.trim() : null,
-        relayUrl: relayUrl.trim() ? relayUrl.trim() : null,
-      })
+      await onSaveConnect({ ticket: ticket.trim() ? ticket.trim() : null })
     } catch (saveError) {
       setError(errorMessage(saveError))
     } finally {
@@ -59,49 +46,44 @@ export function SettingsPanel({
       <h2 id="settings-heading">Connection</h2>
 
       <div className="identity">
-        <span className="field-label">Client NodeId</span>
+        <span className="field-label">Yggdrasil address</span>
         <output
-          className={identityNodeId ? 'identity-value' : 'identity-value identity-value--pending'}
-          aria-label="Client NodeId"
+          className={identity ? 'identity-value' : 'identity-value identity-value--pending'}
+          aria-label="Yggdrasil address"
         >
-          {identityNodeId ?? 'Loading…'}
+          {identity?.address ?? 'Loading…'}
         </output>
-        {identityNodeId ? (
-          <CopyButton text={identityNodeId} label="Copy NodeId" onCopy={onCopy} />
+        {identity ? (
+          <CopyButton text={identity.address} label="Copy address" onCopy={onCopy} />
         ) : null}
       </div>
 
+      <div className="identity">
+        <span className="field-label">Public key</span>
+        <output
+          className={identity ? 'identity-value identity-key' : 'identity-value identity-value--pending'}
+          aria-label="Client public key"
+        >
+          {identity?.publicKey ?? 'Loading…'}
+        </output>
+        {identity ? (
+          <CopyButton text={identity.publicKey} label="Copy public key" onCopy={onCopy} />
+        ) : null}
+      </div>
+
+      <p className="field-help">
+        The operator must allowlist this public key on the Hermes host with{' '}
+        <code>/ygg_allow &lt;public key&gt;</code> before the first prompt.
+      </p>
+
       <form className="settings-form" onSubmit={(event) => void handleSubmit(event)}>
         <Label htmlFor="server-ticket">Server ticket</Label>
-        <Input
+        <Textarea
           id="server-ticket"
-          value={serverTicket}
-          onChange={(event) => setServerTicket(event.target.value)}
-          placeholder="endpoint…"
-          autoComplete="off"
-          spellCheck={false}
-        />
-
-        <Label htmlFor="server-node-id">Server NodeId (alternative)</Label>
-        <Input
-          id="server-node-id"
-          value={serverNodeId}
-          onChange={(event) => setServerNodeId(event.target.value)}
-          placeholder="Base32 NodeId"
-          autoComplete="off"
-          spellCheck={false}
-          aria-describedby="target-help"
-        />
-        <p id="target-help" className="field-help">
-          Paste a ticket or a NodeId. A ticket is preferred and wins if both fields are filled.
-        </p>
-
-        <Label htmlFor="relay-url">Relay URL (optional)</Label>
-        <Input
-          id="relay-url"
-          value={relayUrl}
-          onChange={(event) => setRelayUrl(event.target.value)}
-          placeholder="https://relay.example"
+          rows={2}
+          value={ticket}
+          onChange={(event) => setTicket(event.target.value)}
+          placeholder="ygg://[200:...]:4242?key=..."
           autoComplete="off"
           spellCheck={false}
         />

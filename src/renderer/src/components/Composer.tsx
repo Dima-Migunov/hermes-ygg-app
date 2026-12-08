@@ -33,7 +33,7 @@ function carriesFiles(event: DragEvent<HTMLFormElement>): boolean {
 }
 
 const ATTACHMENTS_UNSUPPORTED =
-  'Update the Hermes Iroh-channel server to a version that supports attachments.'
+  'Update the Hermes Ygg server to a version that supports attachments.'
 
 interface ComposerProps {
   disabled: boolean

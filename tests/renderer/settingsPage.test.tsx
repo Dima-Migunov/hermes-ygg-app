@@ -10,11 +10,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 const noop = async (): Promise<void> => undefined
 
-const config: ClientConfig = {
-  serverTicket: 'ticket-abc',
-  serverNodeId: 'node-xyz',
-  relayUrl: 'https://relay.example',
-}
+const config: ClientConfig = { ticket: 'ticket-abc' }
 
 async function saveConfig(value: ClientConfig): Promise<ClientConfig> {
   return value
@@ -35,7 +31,7 @@ afterEach(() => {
 function page(status: ConnectionStatus = { state: 'disconnected' }): ReactElement {
   return (
     <SettingsPage
-      identityNodeId="client-node-id"
+      identity={{ address: 'client-address', publicKey: 'client-key' }}
       config={config}
       status={status}
       onSaveConnect={saveConfig}
@@ -56,10 +52,11 @@ describe('SettingsPage', () => {
     expect(html).toContain('>Settings</h2>')
     expect(html).toContain('>Back</button>')
     expect(html).toContain('id="server-ticket"')
-    expect(html).toContain('id="server-node-id"')
-    expect(html).toContain('id="relay-url"')
-    expect(html).toContain('client-node-id')
-    expect(html).toContain('>Copy NodeId</button>')
+    expect(html).toContain('client-address')
+    expect(html).toContain('client-key')
+    expect(html).toContain('>Copy address</button>')
+    expect(html).toContain('>Copy public key</button>')
+    expect(html).toContain('/ygg_allow')
     expect(html).toContain('status-dot--disconnected')
     expect(html).toContain('Save &amp; connect')
   })

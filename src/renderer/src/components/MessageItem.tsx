@@ -452,7 +452,7 @@ function useDownloadThumbnail(
       .preview(fileId)
       .then((data) => {
         if (!active) return
-        const url = `data:image/jpeg;base64,${data}`
+        const url = `data:${mime};base64,${data}`
         downloadPreviewCache.set(fileId, url)
         setSrc(url)
       })
@@ -524,9 +524,6 @@ function ServedFileRow({
       <div className="served-file-meta">
         <span className="served-file-mime">{file.mime}</span>
         <span>{downloadStatusLabel(file, download)}</span>
-        {download?.path ? (
-          <span>{download.path === 'direct' ? 'Direct' : 'Relay'}</span>
-        ) : null}
         {download && showProgress ? (
           <span>
             {formatAttachmentSize(download.bytes)} of {formatAttachmentSize(file.size)}

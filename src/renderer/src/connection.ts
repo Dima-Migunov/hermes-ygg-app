@@ -26,5 +26,5 @@ export function connectionStatusLabel(status: ConnectionStatus): string {
 }
 
 export function formatWindowTitle(state: ConnectionState, version: string): string {
-  return `Hermes Iroh: ${version} - ${connectionLabel(state)}`
+  return `Hermes Ygg: ${version} - ${connectionLabel(state)}`
 }

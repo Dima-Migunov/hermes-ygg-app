@@ -1,5 +1,8 @@
+pub mod attachments;
+pub mod catalogs;
 pub mod client;
 pub mod commands;
+pub mod downloads;
 pub mod errors;
 pub mod events;
 pub mod hexutil;
@@ -12,6 +15,7 @@ pub mod sidecar;
 pub mod state;
 pub mod storage;
 pub mod ticket;
+pub mod updater;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -20,9 +24,12 @@ use tauri::webview::{NewWindowResponse, WebviewWindowBuilder};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::catalogs::CatalogCache;
+use crate::downloads::DownloadManager;
 use crate::errors::AppError;
 use crate::events::{EventSink, TauriEventSink};
 use crate::prompt::PromptCoordinator;
+use crate::protocol::AppNotice;
 use crate::protocol::ConnectionStatus;
 use crate::sessions::SessionStore;
 use crate::sidecar::manager::SidecarManager;
@@ -30,10 +37,16 @@ use crate::sidecar::{config as sidecar_config, install};
 use crate::state::AppState;
 use crate::storage::atomic_file;
 use crate::storage::config::{config_path, ConfigStore};
+use crate::updater::UpdaterController;
 
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             commands::identity_get,
             commands::config_get,
@@ -45,13 +58,34 @@ pub fn run() {
             commands::sessions_create,
             commands::sessions_activate,
             commands::sessions_get,
+            commands::sessions_get_active,
+            commands::prompt_history,
             commands::sessions_rename,
             commands::sessions_delete,
             commands::prompt_send,
-            commands::ui_respond,
+            commands::prompt_respond,
             commands::prompt_cancel,
+            commands::clipboard_write,
+            commands::attachment_supported,
+            commands::commands_catalog,
             commands::models_catalog,
             commands::model_select,
+            commands::attachment_read,
+            commands::clipboard_read_image,
+            commands::downloads_list,
+            commands::download_start,
+            commands::download_pause,
+            commands::download_resume,
+            commands::download_cancel,
+            commands::download_delete,
+            commands::download_open,
+            commands::download_save_as,
+            commands::download_preview,
+            commands::notices_get,
+            commands::updater_check,
+            commands::updater_install,
+            commands::updater_restart,
+            commands::updater_open_release_page,
         ])
         .setup(|app| {
             if let Err(error) = setup_app(app) {
@@ -88,10 +122,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         &data_dir.join("ygg.conf"),
     )?;
 
+    let mut notices = Vec::new();
     let mut config_store = ConfigStore::new(config_path(&data_dir));
     config_store.load()?;
     if let Some(warning) = config_store.warning() {
         eprintln!("{warning}");
+        notices.push(AppNotice::warning(warning.to_owned()));
     }
     let initial_ticket = config_store
         .get_cached()
@@ -105,6 +141,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
     sessions.initialize()?;
     for warning in sessions.warnings() {
         eprintln!("{warning}");
+        notices.push(AppNotice::warning(warning));
     }
 
     let events: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
@@ -127,20 +164,37 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
             events.connection_status(status);
         })
     })?);
+    let downloads = Arc::new(DownloadManager::new(
+        data_dir.join("downloads"),
+        identity.clone(),
+        Arc::clone(&events),
+    ));
     let coordinator = Arc::new(PromptCoordinator::new(
         identity.clone(),
         Arc::clone(&sidecar),
         sessions.clone(),
+        Arc::clone(&downloads),
         Arc::clone(&events),
     ));
+    let updater = Arc::new(UpdaterController::new(
+        app.handle().clone(),
+        Arc::clone(&events),
+        env!("CARGO_PKG_VERSION").to_owned(),
+    ));
+    updater.clone().spawn_scheduler();
 
     app.manage(AppState {
+        app: app.handle().clone(),
         identity,
         config_store,
         sidecar: Arc::clone(&sidecar),
         sessions,
         coordinator: Arc::clone(&coordinator),
+        downloads,
+        updater,
+        catalogs: CatalogCache::new(),
         events: Arc::clone(&events),
+        notices,
         data_dir,
         shutdown_started: std::sync::atomic::AtomicBool::new(false),
     });
@@ -281,7 +335,7 @@ mod tests {
             .lines()
             .filter(|line| line.trim_start().starts_with("commands::"))
             .count();
-        assert_eq!(registered, 17);
+        assert_eq!(registered, 38);
         for command in [
             "identity_get",
             "config_get",
@@ -293,13 +347,34 @@ mod tests {
             "sessions_create",
             "sessions_activate",
             "sessions_get",
+            "sessions_get_active",
+            "prompt_history",
             "sessions_rename",
             "sessions_delete",
             "prompt_send",
-            "ui_respond",
+            "prompt_respond",
             "prompt_cancel",
+            "clipboard_write",
+            "attachment_supported",
+            "commands_catalog",
             "models_catalog",
             "model_select",
+            "attachment_read",
+            "clipboard_read_image",
+            "downloads_list",
+            "download_start",
+            "download_pause",
+            "download_resume",
+            "download_cancel",
+            "download_delete",
+            "download_open",
+            "download_save_as",
+            "download_preview",
+            "notices_get",
+            "updater_check",
+            "updater_install",
+            "updater_restart",
+            "updater_open_release_page",
         ] {
             assert!(
                 source.contains(&format!("commands::{command}")),

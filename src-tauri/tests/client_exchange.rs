@@ -1,14 +1,15 @@
 use std::time::Duration;
 
 use hermes_ygg_app_lib::client::{
-    delete_session, download_file, fetch_commands, fetch_models, run_exchange, run_exchange_full,
-    run_exchange_with, run_exchange_with_control, ui_response_channel, ExchangeTimeouts,
-    PendingAttachment, SessionDeleteResult, UiResponse,
+    delete_session, download_file, download_file_with_timeout, fetch_commands, fetch_commands_with,
+    fetch_models, probe_handshake, run_exchange, run_exchange_full, run_exchange_with,
+    run_exchange_with_control, ui_response_channel, ExchangeTimeouts, PendingAttachment,
+    SessionDeleteResult, UiResponse,
 };
 use hermes_ygg_app_lib::errors::ErrorCode;
 use hermes_ygg_app_lib::identity::Identity;
 use hermes_ygg_app_lib::protocol::{ServerFrame, MAX_FRAME_BYTES};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 const ZERO_KEY: &str = "00000000000000000000000000000000000000000000000000000000000000003b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
@@ -721,4 +722,153 @@ async fn removes_the_partial_file_when_the_server_sends_too_much() {
     .expect_err("excess");
     assert_eq!(error.code, ErrorCode::Protocol);
     assert!(!destination.exists());
+}
+
+#[tokio::test]
+async fn measures_the_signed_hello_round_trip_and_reports_capabilities() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        send_challenge(&mut stream).await;
+        let (read, mut write) = stream.split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        write
+            .write_all(
+                b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"commands\",\"models\"]}\n",
+            )
+            .await
+            .expect("server hello");
+    });
+
+    let info = probe_handshake(port, &identity(), ExchangeTimeouts::default())
+        .await
+        .expect("probe");
+    assert!(info.rtt_ms < 5_000);
+    assert!(info.capabilities.commands);
+    assert!(info.capabilities.models);
+    assert!(!info.capabilities.attachments);
+}
+
+#[tokio::test]
+async fn times_out_when_the_command_catalog_never_arrives() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        send_challenge(&mut stream).await;
+        let (read, mut write) = stream.split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        write
+            .write_all(b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"commands\"]}\n")
+            .await
+            .expect("server hello");
+        let mut request = String::new();
+        reader.read_line(&mut request).await.expect("commands");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let error = fetch_commands_with(
+        port,
+        &identity(),
+        "default",
+        ExchangeTimeouts {
+            handshake: Duration::from_millis(200),
+            turn: Duration::from_millis(200),
+        },
+    )
+    .await
+    .expect_err("timeout");
+    assert_eq!(error.code, ErrorCode::Timeout);
+}
+
+#[tokio::test]
+async fn stops_a_stalled_download_and_keeps_the_partial_file() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        send_challenge(&mut stream).await;
+        let (read, mut write) = stream.split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        write
+            .write_all(b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"file-transfer\"]}\n")
+            .await
+            .expect("server hello");
+        let mut request = String::new();
+        reader.read_line(&mut request).await.expect("file_get");
+        write
+            .write_all(b"{\"type\":\"file_data\",\"file_id\":\"file-1\",\"offset\":0,\"data\":\"aGVsbG8g\",\"eof\":false}\n")
+            .await
+            .expect("chunk");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let error = download_file_with_timeout(
+        port,
+        &identity(),
+        &offer(b"hello world"),
+        &destination,
+        None,
+        Duration::from_millis(200),
+        |_| {},
+    )
+    .await
+    .expect_err("stalled");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(std::fs::read(&destination).expect("partial"), b"hello ");
+}
+
+#[tokio::test]
+async fn removes_the_file_when_the_hash_does_not_match() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        serve_file(stream, vec![(0, b"hello world", true)]).await;
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let mut wrong = offer(b"hello world");
+    wrong.sha256 = Some("0".repeat(64));
+    let error = download_file(port, &identity(), &wrong, &destination, None)
+        .await
+        .expect_err("hash");
+    assert_eq!(error.code, ErrorCode::Protocol);
+    assert!(!destination.exists());
+}
+
+#[tokio::test]
+async fn keeps_the_write_half_open_when_there_is_no_control_task() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (stream, _prompt) = handshake(stream).await;
+        let (mut read, mut write) = stream.into_split();
+
+        // A model switch uses `run_exchange` (no UI control task). The client
+        // must keep its write half open; an early EOF makes the gateway treat
+        // the turn as cancelled and close the stream without a response.
+        let mut buffer = [0u8; 1];
+        let early = tokio::time::timeout(Duration::from_millis(200), read.read(&mut buffer)).await;
+        assert!(early.is_err(), "client half-closed before the response");
+
+        write
+            .write_all(
+                b"{\"type\":\"start\",\"session_id\":\"default\"}\n{\"type\":\"delta\",\"content\":\"ok\"}\n{\"type\":\"done\"}\n",
+            )
+            .await
+            .expect("frames");
+    });
+
+    let mut frames = Vec::new();
+    run_exchange(port, &identity(), "default", "hello", |frame| {
+        frames.push(frame)
+    })
+    .await
+    .expect("exchange");
+    assert!(matches!(frames.last(), Some(ServerFrame::Done { .. })));
 }

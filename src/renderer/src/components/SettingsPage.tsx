@@ -1,12 +1,12 @@
 import { useEffect, useRef, type RefObject } from 'react'
-import type { ClientConfig, ConnectionStatus } from '@shared/protocol'
+import type { ClientConfig, ConnectionStatus, Identity } from '@shared/protocol'
 import { AppearancePanel } from './AppearancePanel'
 import { SettingsPanel } from './SettingsPanel'
 import { StatusIndicator } from './StatusIndicator'
 import { Button } from '@/components/ui/button'
 
 interface SettingsPageProps {
-  identityNodeId: string | null
+  identity: Identity | null
   config: ClientConfig | null
   status: ConnectionStatus
   onSaveConnect: (config: ClientConfig) => Promise<ClientConfig>
@@ -16,7 +16,7 @@ interface SettingsPageProps {
 }
 
 export function SettingsPage({
-  identityNodeId,
+  identity,
   config,
   status,
   onSaveConnect,
@@ -45,7 +45,7 @@ export function SettingsPage({
         <StatusIndicator status={status} />
 
         <SettingsPanel
-          identityNodeId={identityNodeId}
+          identity={identity}
           config={config}
           onSaveConnect={onSaveConnect}
           onCopy={onCopy}

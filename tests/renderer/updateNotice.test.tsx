@@ -16,7 +16,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock('@renderer/bridge', () => ({ bridge: api }))
 
-const RELEASE_URL = 'https://github.com/Dima-Migunov/hermes-iroh-app/releases/latest'
+const RELEASE_URL = 'https://github.com/Dima-Migunov/hermes-ygg-app/releases/latest'
 
 function state(overrides: Partial<UpdaterState> = {}): UpdaterState {
   return {

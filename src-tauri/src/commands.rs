@@ -1,18 +1,28 @@
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
+use tauri_plugin_opener::OpenerExt;
 
+use crate::attachments::{self, AttachmentPayload};
+use crate::downloads::DownloadState;
 use crate::errors::AppError;
-use crate::protocol::{is_valid_session_id, ConnectionStatus, ModelCatalog};
+use crate::protocol::{is_valid_session_id, AppNotice, ConnectionStatus, ModelCatalog};
 use crate::sessions::{SessionSnapshot, SessionSummary};
 use crate::state::AppState;
 use crate::storage::config::ClientConfig;
 use crate::ticket;
+use crate::updater::UpdaterState;
 
 const CONFIG_FIELD_LIMIT: usize = 4_096;
 const PROMPT_TEXT_LIMIT: usize = 200_000;
 const MODEL_ID_LIMIT: usize = 256;
 const MODEL_PROVIDER_LIMIT: usize = 128;
+const CLIPBOARD_TEXT_LIMIT: usize = 1_000_000;
+const ATTACHMENT_PREVIEW_LIMIT: usize = crate::protocol::MAX_ATTACHMENT_BYTES as usize;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +65,8 @@ pub struct ConfigPayload {
 pub struct PromptPayload {
     session_id: String,
     text: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +76,38 @@ pub struct UiResponsePayload {
     tool_call_id: String,
     response_type: String,
     payload: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CancelPayload {
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DownloadTargetPayload {
+    file_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSubmissionResult {
+    pub request_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeletionResult {
+    pub sessions: Vec<SessionSummary>,
+    pub active_session: SessionSnapshot,
+    pub agent_session_deleted: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClipboardImage {
+    mime: String,
+    data: String,
 }
 
 pub fn parse_ui_response(
@@ -95,10 +139,24 @@ pub fn parse_ui_response(
     ))
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PromptSubmissionResult {
-    pub request_id: String,
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, AppError> {
+    let expected = width as usize * height as usize * 4;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(AppError::configuration("The clipboard image is invalid."));
+    }
+    let mut output = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut output, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|_| AppError::internal("The clipboard image could not be encoded."))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|_| AppError::internal("The clipboard image could not be encoded."))?;
+    }
+    Ok(output)
 }
 
 fn ensure_main_window(window: &WebviewWindow) -> Result<(), AppError> {
@@ -152,19 +210,22 @@ pub fn parse_session_id(value: Value) -> Result<String, AppError> {
     Ok(session_id.to_owned())
 }
 
-pub fn parse_prompt(payload: PromptPayload) -> Result<(String, String), AppError> {
+pub fn parse_prompt(
+    payload: PromptPayload,
+) -> Result<(String, String, Vec<attachments::DecodedAttachment>), AppError> {
     if !is_valid_session_id(&payload.session_id) {
         return Err(AppError::configuration(
             "Invalid request: the session id is invalid.",
         ));
     }
-    if payload.text.trim().is_empty() {
+    let attachments = attachments::decode(payload.attachments)?;
+    if payload.text.trim().is_empty() && attachments.is_empty() {
         return Err(AppError::configuration(
             "Invalid request: text cannot be empty.",
         ));
     }
     require_length(&payload.text, "text", PROMPT_TEXT_LIMIT)?;
-    Ok((payload.session_id, payload.text))
+    Ok((payload.session_id, payload.text, attachments))
 }
 
 pub fn parse_model_id(value: Value) -> Result<String, AppError> {
@@ -199,6 +260,42 @@ pub fn parse_model_provider(value: Value) -> Result<String, AppError> {
         ));
     }
     Ok(provider.to_owned())
+}
+
+fn parse_attachment_id(value: Value) -> Result<String, AppError> {
+    let id = value
+        .as_str()
+        .ok_or_else(|| AppError::configuration("The attachment id must be a string."))?;
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(AppError::configuration("Invalid attachment id."));
+    }
+    Ok(id.to_owned())
+}
+
+fn parse_file_id(payload: DownloadTargetPayload) -> Result<String, AppError> {
+    let id = payload.file_id;
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(AppError::configuration("Invalid file id."));
+    }
+    Ok(id)
+}
+
+fn active_session_id(state: &AppState) -> Result<String, AppError> {
+    state
+        .sessions
+        .snapshot_of_active()
+        .map(|snapshot| snapshot.session.id)
+        .ok_or_else(|| AppError::not_found("There is no active chat."))
 }
 
 #[tauri::command]
@@ -329,19 +426,61 @@ pub async fn sessions_get(
 }
 
 #[tauri::command]
+pub async fn sessions_get_active(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<SessionSnapshot, AppError> {
+    ensure_main_window(&window)?;
+    state
+        .sessions
+        .snapshot_of_active()
+        .ok_or_else(|| AppError::not_found("There is no active chat."))
+}
+
+#[tauri::command]
+pub async fn prompt_history(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, AppError> {
+    ensure_main_window(&window)?;
+    let session_id = active_session_id(&state)?;
+    state.sessions.prompt_history(&session_id)
+}
+
+#[tauri::command]
 pub async fn prompt_send(
     window: WebviewWindow,
     state: State<'_, AppState>,
     payload: PromptPayload,
 ) -> Result<PromptSubmissionResult, AppError> {
     ensure_main_window(&window)?;
-    let (session_id, text) = parse_prompt(payload)?;
-    let request_id = state.coordinator.send_prompt(&session_id, &text).await?;
+    let (session_id, text, attachments) = parse_prompt(payload)?;
+    let request_id = state
+        .coordinator
+        .send_prompt(&session_id, &text, attachments)
+        .await?;
     Ok(PromptSubmissionResult { request_id })
 }
 
 #[tauri::command]
-pub async fn ui_respond(
+pub async fn prompt_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: Option<CancelPayload>,
+) -> Result<bool, AppError> {
+    ensure_main_window(&window)?;
+    if let Some(payload) = payload {
+        if !is_valid_session_id(&payload.session_id) {
+            return Err(AppError::configuration(
+                "Invalid request: the session id is invalid.",
+            ));
+        }
+    }
+    Ok(state.coordinator.cancel())
+}
+
+#[tauri::command]
+pub async fn prompt_respond(
     window: WebviewWindow,
     state: State<'_, AppState>,
     payload: UiResponsePayload,
@@ -354,12 +493,23 @@ pub async fn ui_respond(
 }
 
 #[tauri::command]
-pub async fn prompt_cancel(
+pub async fn clipboard_write(
     window: WebviewWindow,
     state: State<'_, AppState>,
-) -> Result<bool, AppError> {
+    text: Value,
+) -> Result<(), AppError> {
     ensure_main_window(&window)?;
-    Ok(state.coordinator.cancel())
+    let text = text.as_str().ok_or_else(|| {
+        AppError::configuration("Invalid request: the clipboard text must be a string.")
+    })?;
+    require_length(text, "text", CLIPBOARD_TEXT_LIMIT)?;
+    state
+        .app
+        .clipboard()
+        .write_text(text.to_owned())
+        .map_err(|error| {
+            AppError::internal(format!("The clipboard could not be updated. ({error})"))
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -367,17 +517,6 @@ pub async fn prompt_cancel(
 pub struct RenamePayload {
     session_id: String,
     title: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionDeleteReport {
-    pub deleted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_deleted: Option<bool>,
-    pub active_session_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
 }
 
 fn parse_rename(payload: RenamePayload) -> Result<(String, String), AppError> {
@@ -413,15 +552,21 @@ pub async fn sessions_delete(
     window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: Value,
-) -> Result<SessionDeleteReport, AppError> {
+) -> Result<SessionDeletionResult, AppError> {
     ensure_main_window(&window)?;
     let session_id = parse_session_id(session_id)?;
-    let mut agent_deleted = None;
+    if state.coordinator.is_busy() {
+        return Err(AppError::new(
+            crate::errors::ErrorCode::Busy,
+            "A response is already in progress. Stop it before deleting the chat.",
+        ));
+    }
+    let mut agent_deleted = false;
     let mut warning = None;
     if let Some(local_port) = state.sidecar.local_port().await {
         match crate::client::delete_session(local_port, &state.identity, &session_id).await {
-            Ok(crate::client::SessionDeleteResult::Deleted) => agent_deleted = Some(true),
-            Ok(crate::client::SessionDeleteResult::AlreadyAbsent) => agent_deleted = Some(false),
+            Ok(crate::client::SessionDeleteResult::Deleted) => agent_deleted = true,
+            Ok(crate::client::SessionDeleteResult::AlreadyAbsent) => {}
             Ok(crate::client::SessionDeleteResult::Unsupported) => {
                 warning = Some(
                     "The server does not support deleting the agent session; it was deleted locally only."
@@ -440,14 +585,56 @@ pub async fn sessions_delete(
         warning =
             Some("The server is not connected; the chat was deleted locally only.".to_owned());
     }
-    let active = state.sessions.delete(&session_id)?;
+    if state.coordinator.is_busy() {
+        return Err(AppError::new(
+            crate::errors::ErrorCode::Busy,
+            "A response is already in progress. Stop it before deleting the chat.",
+        ));
+    }
+    state.sessions.delete(&session_id)?;
     state.events.history_changed();
-    Ok(SessionDeleteReport {
-        deleted: true,
-        agent_deleted,
-        active_session_id: active.id,
-        warning,
+    if let Some(message) = warning {
+        state.events.notice(&AppNotice::warning(message));
+    }
+    let active_session = state
+        .sessions
+        .snapshot_of_active()
+        .ok_or_else(|| AppError::internal("The active chat could not be restored."))?;
+    Ok(SessionDeletionResult {
+        sessions: state.sessions.list(),
+        active_session,
+        agent_session_deleted: agent_deleted,
     })
+}
+
+#[tauri::command]
+pub async fn attachment_supported(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.sidecar.capabilities().await.attachments)
+}
+
+#[tauri::command]
+pub async fn commands_catalog(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::protocol::CommandEntry>, AppError> {
+    ensure_main_window(&window)?;
+    let session_id = active_session_id(&state)?;
+    let Some(port) = state.sidecar.local_port().await else {
+        return Err(AppError::new(
+            crate::errors::ErrorCode::ConnectionClosed,
+            "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
+        ));
+    };
+    if let Some(catalog) = state.catalogs.commands(port) {
+        return Ok(catalog.commands);
+    }
+    let catalog = crate::client::fetch_commands(port, &state.identity, &session_id).await?;
+    state.catalogs.store_commands(port, catalog.clone());
+    Ok(catalog.commands)
 }
 
 #[tauri::command]
@@ -464,7 +651,14 @@ pub async fn models_catalog(
             "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
         ));
     };
-    crate::client::fetch_models(local_port, &state.identity, &session_id).await
+    if let Some(catalog) = state.catalogs.models(local_port, &session_id) {
+        return Ok(catalog);
+    }
+    let catalog = crate::client::fetch_models(local_port, &state.identity, &session_id).await?;
+    state
+        .catalogs
+        .store_models(local_port, &session_id, catalog.clone());
+    Ok(catalog)
 }
 
 #[tauri::command]
@@ -479,10 +673,295 @@ pub async fn model_select(
     let session_id = parse_session_id(session_id)?;
     let model = parse_model_id(model)?;
     let provider = parse_model_provider(provider)?;
-    state
+    let reply = state
         .coordinator
         .select_model(&session_id, &model, &provider)
+        .await?;
+    state.catalogs.invalidate_models(&session_id);
+    Ok(reply)
+}
+
+#[tauri::command]
+pub async fn attachment_read(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: Value,
+    attachment_id: Value,
+) -> Result<String, AppError> {
+    ensure_main_window(&window)?;
+    let session_id = parse_session_id(session_id)?;
+    let attachment_id = parse_attachment_id(attachment_id)?;
+    let bytes =
+        state
+            .sessions
+            .read_attachment(&session_id, &attachment_id, ATTACHMENT_PREVIEW_LIMIT)?;
+    Ok(STANDARD.encode(bytes))
+}
+
+#[tauri::command]
+pub async fn clipboard_read_image(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<ClipboardImage>, AppError> {
+    ensure_main_window(&window)?;
+    let image = match state.app.clipboard().read_image() {
+        Ok(image) => image,
+        Err(error)
+            if error.to_string()
+                == "The clipboard contents were not available in the requested format or the clipboard is empty." =>
+        {
+            return Ok(None)
+        }
+        Err(error) => {
+            return Err(AppError::internal(format!(
+                "The clipboard image could not be read. ({error})"
+            )))
+        }
+    };
+    let png = encode_png(image.width(), image.height(), image.rgba())?;
+    Ok(Some(ClipboardImage {
+        mime: "image/png".to_owned(),
+        data: STANDARD.encode(png),
+    }))
+}
+
+#[tauri::command]
+pub async fn notices_get(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<AppNotice>, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.notices.clone())
+}
+
+#[tauri::command]
+pub async fn downloads_list(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadState>, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.downloads.list())
+}
+
+#[tauri::command]
+pub async fn download_start(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    let Some(port) = state.sidecar.local_port().await else {
+        return Err(AppError::new(
+            crate::errors::ErrorCode::ConnectionClosed,
+            "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
+        ));
+    };
+    state.downloads.start(&file_id, port)
+}
+
+#[tauri::command]
+pub async fn download_pause(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.pause(&file_id)
+}
+
+#[tauri::command]
+pub async fn download_resume(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    download_start(window, state, payload).await
+}
+
+#[tauri::command]
+pub async fn download_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.cancel(&file_id)
+}
+
+#[tauri::command]
+pub async fn download_delete(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.delete(&file_id)
+}
+
+#[tauri::command]
+pub async fn download_open(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    let path = state.downloads.path_for(&file_id)?;
+    let executable = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "exe" | "msi" | "bat" | "cmd" | "sh" | "ps1" | "app" | "dmg" | "deb" | "appimage"
+            )
+        })
+        .unwrap_or(false);
+    let choice = state
+        .app
+        .dialog()
+        .message(if executable {
+            format!(
+                "This file looks like an executable or installer, so the app will not open it.\n\n{}\n\nYou can still show it in its folder if you trust it.",
+                path.display()
+            )
+        } else {
+            format!(
+                "Open this downloaded file?\n\n{}\n\nOnly open files you trust.",
+                path.display()
+            )
+        })
+        .title(if executable {
+            "Executable download refused"
+        } else {
+            "Open downloaded file"
+        })
+        .buttons(if executable {
+            MessageDialogButtons::OkCancelCustom("Show in folder".to_owned(), "Cancel".to_owned())
+        } else {
+            MessageDialogButtons::YesNoCancelCustom(
+                "Open".to_owned(),
+                "Show in folder".to_owned(),
+                "Cancel".to_owned(),
+            )
+        })
+        .blocking_show_with_result();
+    match choice {
+        MessageDialogResult::Yes | MessageDialogResult::Ok if !executable => state
+            .app
+            .opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|_| AppError::internal("The downloaded file could not be opened.")),
+        MessageDialogResult::Ok if executable => state
+            .app
+            .opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|_| AppError::internal("The download folder could not be opened.")),
+        MessageDialogResult::No => state
+            .app
+            .opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|_| AppError::internal("The download folder could not be opened.")),
+        MessageDialogResult::Custom(label) if label == "Open" && !executable => state
+            .app
+            .opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|_| AppError::internal("The downloaded file could not be opened.")),
+        MessageDialogResult::Custom(label) if label == "Show in folder" => state
+            .app
+            .opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|_| AppError::internal("The download folder could not be opened.")),
+        _ => Ok(()),
+    }
+}
+
+#[tauri::command]
+pub async fn download_save_as(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<bool, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    let path = state.downloads.path_for(&file_id)?;
+    let name = state
+        .downloads
+        .list()
+        .into_iter()
+        .find(|state| state.id == file_id)
+        .map(|state| state.name)
+        .unwrap_or_else(|| "download".to_owned());
+    let Some(target) = state
+        .app
+        .dialog()
+        .file()
+        .set_file_name(name)
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let target = target
+        .into_path()
+        .map_err(|_| AppError::configuration("The selected save location is invalid."))?;
+    tokio::task::spawn_blocking(move || crate::downloads::save_as(&path, &target))
         .await
+        .map_err(|error| AppError::internal(format!("The file copy failed. ({error})")))?
+        .map(|()| true)
+}
+
+#[tauri::command]
+pub async fn download_preview(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<String, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.preview(&file_id)
+}
+
+#[tauri::command]
+pub async fn updater_check(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UpdaterState, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.updater.check().await)
+}
+
+#[tauri::command]
+pub async fn updater_install(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UpdaterState, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.updater.install().await)
+}
+
+#[tauri::command]
+pub async fn updater_restart(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    state.updater.restart().map_err(AppError::internal)
+}
+
+#[tauri::command]
+pub async fn updater_open_release_page(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    state
+        .updater
+        .open_release_page()
+        .map_err(AppError::internal)
 }
 
 #[cfg(test)]
@@ -556,15 +1035,26 @@ mod tests {
 
     #[test]
     fn validates_prompt_fields_without_side_effects() {
-        assert!(parse_prompt(prompt_payload(json!({
+        let (session, text, attachments) = parse_prompt(prompt_payload(json!({
             "sessionId": "session-1",
             "text": "hello"
         })))
-        .is_ok());
+        .expect("valid");
+        assert_eq!(session, "session-1");
+        assert_eq!(text, "hello");
+        assert!(attachments.is_empty());
         for value in [
             json!({ "sessionId": "../escape", "text": "hi" }),
             json!({ "sessionId": "session-1", "text": "   " }),
             json!({ "sessionId": "session-1", "text": "x".repeat(PROMPT_TEXT_LIMIT + 1) }),
+            json!({
+                "sessionId": "session-1",
+                "text": "hi",
+                "attachments": [{
+                    "id": "a1", "kind": "file", "name": "a.txt", "mime": "text/plain",
+                    "size": 5, "data": "not base64!"
+                }]
+            }),
         ] {
             assert_eq!(
                 parse_prompt(prompt_payload(value))
@@ -635,6 +1125,21 @@ mod tests {
         for invalid in [json!(42), json!("../escape"), json!("a..b"), json!("")] {
             assert_eq!(
                 parse_session_id(invalid).expect_err("invalid").code,
+                ErrorCode::Configuration
+            );
+        }
+    }
+
+    #[test]
+    fn validates_file_ids() {
+        let payload = |value: &str| {
+            serde_json::from_value::<DownloadTargetPayload>(json!({ "fileId": value }))
+                .expect("payload")
+        };
+        assert_eq!(parse_file_id(payload("file-1")).expect("valid"), "file-1");
+        for invalid in ["../x", "", "a/b"] {
+            assert_eq!(
+                parse_file_id(payload(invalid)).expect_err("invalid").code,
                 ErrorCode::Configuration
             );
         }

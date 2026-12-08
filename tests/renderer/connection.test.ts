@@ -19,10 +19,10 @@ describe('connectionStatusLabel', () => {
 describe('formatWindowTitle', () => {
   const version = '1.2.3'
   it.each([
-    ['disconnected', `Hermes Iroh: ${version} - Disconnected`],
-    ['connecting', `Hermes Iroh: ${version} - Connecting…`],
-    ['connected', `Hermes Iroh: ${version} - Connected`],
-    ['error', `Hermes Iroh: ${version} - Error`],
+    ['disconnected', `Hermes Ygg: ${version} - Disconnected`],
+    ['connecting', `Hermes Ygg: ${version} - Connecting…`],
+    ['connected', `Hermes Ygg: ${version} - Connected`],
+    ['error', `Hermes Ygg: ${version} - Error`],
   ] as const)('formats the %s state', (state, expected) => {
     expect(formatWindowTitle(state, version)).toBe(expected)
   })

@@ -8,7 +8,7 @@ import {
   type ChatState,
 } from '@renderer/state/chatReducer'
 
-const config: ClientConfig = { serverTicket: null, serverNodeId: null, relayUrl: null }
+const config: ClientConfig = { ticket: null }
 
 function session(id: string): SessionSummary {
   return {
@@ -26,7 +26,7 @@ function snapshot(id: string, messages: StoredMessage[] = []): SessionSnapshot {
 function bootstrapped(): ChatState {
   return chatReducer(initialChatState, {
     type: 'bootstrap',
-    identityNodeId: 'client-node',
+    identity: { address: 'client-address', publicKey: 'client-key' },
     config,
     connection: { state: 'connected' },
     sessions: [session('session-0')],

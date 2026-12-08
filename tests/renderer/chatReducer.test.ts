@@ -16,11 +16,7 @@ import {
   type ChatState,
 } from '@renderer/state/chatReducer'
 
-const config: ClientConfig = {
-  serverTicket: 'ticket',
-  serverNodeId: null,
-  relayUrl: null,
-}
+const config: ClientConfig = { ticket: 'ticket' }
 
 const sessionA: SessionSummary = {
   id: 'session-a',
@@ -51,7 +47,7 @@ function bootstrapped(messages: StoredMessage[] = []): ChatState {
   const snapshot: SessionSnapshot = { session: sessionA, messages }
   return chatReducer(initialChatState, {
     type: 'bootstrap',
-    identityNodeId: 'client-node',
+    identity: { address: 'client-address', publicKey: 'client-key' },
     config,
     connection: { state: 'connected' },
     sessions: [sessionA],
@@ -805,7 +801,7 @@ describe('chatReducer terminal failures', () => {
 
     state = chatReducer(state, {
       type: 'bootstrap',
-      identityNodeId: 'client-node',
+      identity: { address: 'client-address', publicKey: 'client-key' },
       config,
       connection: { state: 'connected' },
       sessions: [sessionA],
@@ -824,7 +820,7 @@ describe('chatReducer session previews', () => {
   it('seeds the preview from the bootstrapped snapshot', () => {
     const state = chatReducer(initialChatState, {
       type: 'bootstrap',
-      identityNodeId: 'client-node',
+      identity: { address: 'client-address', publicKey: 'client-key' },
       config,
       connection: { state: 'connected' },
       sessions: [sessionA],
@@ -934,7 +930,6 @@ describe('chatReducer session previews', () => {
       size: 4096,
       bytes: 1024,
       status: 'downloading',
-      path: 'relay',
     }
     state = chatReducer(state, { type: 'download/state', download })
     expect(state.downloads['file-1']).toEqual(download)

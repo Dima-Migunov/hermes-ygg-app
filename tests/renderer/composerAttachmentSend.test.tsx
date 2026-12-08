@@ -123,7 +123,7 @@ describe('Composer attachment submission', () => {
     expect(textarea().value).toBe('keep me')
     expect(rows()).toHaveLength(1)
     expect(errorText()).toBe(
-      'Update the Hermes Iroh-channel server to a version that supports attachments.',
+      'Update the Hermes Ygg server to a version that supports attachments.',
     )
   })
 

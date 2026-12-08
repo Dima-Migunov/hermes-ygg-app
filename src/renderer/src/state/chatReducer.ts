@@ -4,6 +4,7 @@ import type {
   ConnectionStatus,
   DownloadState,
   ErrorCode,
+  Identity,
   ModelCatalog,
   PromptEvent,
   ResponseMetadata,
@@ -34,7 +35,7 @@ const CLOSED_MODEL_PICKER: ModelPickerState = {
 }
 
 export interface ChatState {
-  identityNodeId: string | null
+  identity: Identity | null
   config: ClientConfig | null
   connection: ConnectionStatus
   sessions: SessionSummary[]
@@ -63,7 +64,7 @@ export const MAX_NOTICES = 20
 const EMPTY_MESSAGES: StoredMessage[] = []
 
 export const initialChatState: ChatState = {
-  identityNodeId: null,
+  identity: null,
   config: null,
   connection: { state: 'disconnected' },
   sessions: [],
@@ -96,7 +97,7 @@ function nextNoticeId(): string {
 export type ChatAction =
   | {
       type: 'bootstrap'
-      identityNodeId: string | null
+      identity: Identity | null
       config: ClientConfig | null
       connection: ConnectionStatus
       sessions: SessionSummary[]
@@ -105,7 +106,7 @@ export type ChatAction =
     }
   | {
       type: 'bootstrap/deferred'
-      identityNodeId: string | null
+      identity: Identity | null
       config: ClientConfig | null
       sessions: SessionSummary[]
       notices: AppNotice[]
@@ -189,7 +190,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...withPreviews(state, {
           [sessionId]: previewOfMessages(action.snapshot.messages),
         }),
-        identityNodeId: action.identityNodeId,
+        identity: action.identity,
         config: action.config,
         connection: action.connection,
         sessions: action.sessions,
@@ -209,7 +210,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       ]
       return {
         ...state,
-        identityNodeId: action.identityNodeId,
+        identity: action.identity,
         config: state.config ?? action.config,
         sessions,
         notices: mergeNotices(state.notices, action.notices),

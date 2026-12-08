@@ -30,8 +30,9 @@ export interface FileActions {
 
 export function servedFileCaption(
   toolCalls: ToolCall[] | undefined,
-  toolCallId: string,
+  toolCallId?: string,
 ): string | undefined {
+  if (!toolCallId) return undefined
   const call = toolCalls?.find((entry) => entry.id === toolCallId)
   const caption = call?.arguments?.caption
   if (typeof caption !== 'string') return undefined

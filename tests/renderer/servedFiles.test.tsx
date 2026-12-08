@@ -41,7 +41,6 @@ function download(overrides: Partial<DownloadState> = {}): DownloadState {
     size: file.size,
     bytes: 0,
     status: 'downloading',
-    path: 'direct',
     ...overrides,
   }
 }
@@ -165,7 +164,6 @@ describe('MessageItem served files', () => {
     expect(html).toContain('Nightly backup')
     expect(html).toContain('application/x-tar')
     expect(html).toContain('Downloading 50%')
-    expect(html).toContain('Direct')
     expect(html).toContain('aria-valuenow="50"')
   })
 
@@ -294,7 +292,7 @@ describe('MessageItem served files', () => {
     const thumbnail = container.querySelector('button.served-file-thumbnail')
     expect(thumbnail?.getAttribute('aria-label')).toBe('Open photo.png')
     const rendered = thumbnail?.querySelector('img')
-    expect(rendered?.getAttribute('src')).toBe('data:image/jpeg;base64,AAAA')
+    expect(rendered?.getAttribute('src')).toBe('data:image/png;base64,AAAA')
     expect(rendered?.getAttribute('alt')).toBe('')
     expect(container.textContent).toContain('Save As')
     expect(container.querySelectorAll('button.served-file-action')).toHaveLength(2)
@@ -371,7 +369,7 @@ describe('MessageItem served files', () => {
     await mountDom(image, { [image.id]: imageDownload() }, first)
     await mountDom(
       image,
-      { [image.id]: imageDownload({ status: 'deleted', path: undefined }) },
+      { [image.id]: imageDownload({ status: 'deleted' }) },
       actions(),
     )
 
@@ -413,7 +411,7 @@ describe('MessageItem served files', () => {
 
     const deleted = render(
       { files: [image], toolCalls: [] },
-      { [image.id]: imageDownload({ status: 'deleted', path: undefined }) },
+      { [image.id]: imageDownload({ status: 'deleted' }) },
       actions(),
     )
     expect(deleted).toContain('Deleted')

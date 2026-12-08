@@ -9,8 +9,8 @@ signed-hello protocol.
 - macOS arm64 (DMG)
 - Linux x64 and arm64 (AppImage and deb)
 
-The app does **not** use Iroh, a system-wide Yggdrasil install, a TUN device,
-root access, or a tunnel.
+The app needs no system-wide Yggdrasil install, TUN device, root access, or
+tunnel.
 
 ## Install
 

@@ -59,6 +59,25 @@ pub const MAX_FILE_MIME_CHARS: usize = 255;
 pub const UI_TOOL_MODES: [&str; 3] = ["present", "prompt_user", "render_spec"];
 pub const UI_RESPONSE_TYPES: [&str; 2] = ["answer", "spec_validation"];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppNotice {
+    pub level: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_dismiss_ms: Option<u64>,
+}
+
+impl AppNotice {
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self {
+            level: "warning".to_owned(),
+            message: message.into(),
+            auto_dismiss_ms: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub models: bool,
@@ -108,6 +127,8 @@ pub struct ConnectionStatus {
     pub state: ConnectionState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
 }
 
 impl ConnectionStatus {
@@ -115,6 +136,7 @@ impl ConnectionStatus {
         Self {
             state: ConnectionState::Disconnected,
             message: None,
+            rtt_ms: None,
         }
     }
 
@@ -122,6 +144,7 @@ impl ConnectionStatus {
         Self {
             state: ConnectionState::Connecting,
             message: None,
+            rtt_ms: None,
         }
     }
 
@@ -129,6 +152,15 @@ impl ConnectionStatus {
         Self {
             state: ConnectionState::Connected,
             message: None,
+            rtt_ms: None,
+        }
+    }
+
+    pub fn connected_with_rtt(rtt_ms: u64) -> Self {
+        Self {
+            state: ConnectionState::Connected,
+            message: None,
+            rtt_ms: Some(rtt_ms),
         }
     }
 
@@ -136,6 +168,7 @@ impl ConnectionStatus {
         Self {
             state: ConnectionState::Error,
             message: Some(message.into()),
+            rtt_ms: None,
         }
     }
 }
@@ -175,13 +208,11 @@ pub struct CommandEntry {
     pub name: String,
     pub description: String,
     pub category: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub argument_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub args_hint: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args_hint: String,
+    #[serde(default)]
     pub aliases: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub subcommands: Vec<String>,
 }
 
@@ -565,7 +596,7 @@ fn parse_command_entry(value: &Value) -> Option<CommandEntry> {
         description: description.to_owned(),
         category: category.to_owned(),
         argument_mode,
-        args_hint: (!args_hint.is_empty()).then(|| args_hint.to_owned()),
+        args_hint: args_hint.to_owned(),
         aliases: names("aliases", MAX_COMMAND_ALIASES),
         subcommands: names("subcommands", MAX_COMMAND_SUBCOMMANDS),
     })

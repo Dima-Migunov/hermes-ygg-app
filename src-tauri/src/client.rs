@@ -183,6 +183,11 @@ pub async fn run_exchange_full(
         .await?;
     let server_hello = parse_server_hello(&hello_line)?;
     frames.set_line_limit(server_hello.capabilities().line_cap());
+    if !attachments.is_empty() && !server_hello.capabilities().attachments {
+        return Err(AppError::protocol(
+            "The server does not support attachments.",
+        ));
+    }
 
     write_line(&mut writer, &prompt, timeouts.handshake).await?;
 
@@ -196,8 +201,13 @@ pub async fn run_exchange_full(
         }
     }
 
-    let _control = control.map(|mut responses| {
-        ControlTask(tokio::spawn(async move {
+    // Only move the write half into a control task when there is one. `map`
+    // would build the closure -- and move `writer` into it -- even for `None`,
+    // dropping it at once. That half-closes the stream, and the gateway cancels
+    // the turn before it can answer (`/model` switches hit this).
+    #[allow(clippy::manual_map)]
+    let _control = match control {
+        Some(mut responses) => Some(ControlTask(tokio::spawn(async move {
             while let Some(response) = responses.recv().await {
                 let Ok(line) = serialize_ui_response(
                     &response.request_id,
@@ -214,8 +224,9 @@ pub async fn run_exchange_full(
                     break;
                 }
             }
-        }))
-    });
+        }))),
+        None => None,
+    };
 
     let deadline = tokio::time::Instant::now() + timeouts.turn;
     let mut started = false;
@@ -370,11 +381,51 @@ pub enum SessionDeleteResult {
     Unsupported,
 }
 
+/// Result of one signed-hello probe: the handshake round trip and the server's
+/// negotiated feature set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeInfo {
+    pub rtt_ms: u64,
+    pub capabilities: crate::protocol::Capabilities,
+}
+
+/// Measures the signed-hello round trip (client hello write to server hello
+/// read) and returns the negotiated capabilities.
+pub async fn probe_handshake(
+    local_port: u16,
+    identity: &Identity,
+    timeouts: ExchangeTimeouts,
+) -> Result<HandshakeInfo, AppError> {
+    let (_, _, hello, elapsed) = connect_and_hello_timed(local_port, identity, timeouts).await?;
+    Ok(HandshakeInfo {
+        rtt_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
+        capabilities: hello.capabilities(),
+    })
+}
+
 async fn connect_and_hello(
     local_port: u16,
     identity: &Identity,
     timeouts: ExchangeTimeouts,
 ) -> Result<(FrameReader<OwnedReadHalf>, OwnedWriteHalf, ServerHello), AppError> {
+    let (frames, writer, hello, _) =
+        connect_and_hello_timed(local_port, identity, timeouts).await?;
+    Ok((frames, writer, hello))
+}
+
+async fn connect_and_hello_timed(
+    local_port: u16,
+    identity: &Identity,
+    timeouts: ExchangeTimeouts,
+) -> Result<
+    (
+        FrameReader<OwnedReadHalf>,
+        OwnedWriteHalf,
+        ServerHello,
+        Duration,
+    ),
+    AppError,
+> {
     let stream = timeout_io(
         timeouts.handshake,
         TcpStream::connect(("127.0.0.1", local_port)),
@@ -392,6 +443,7 @@ async fn connect_and_hello(
     let challenge = parse_challenge(&challenge_line)?;
     let signature = identity.sign_hello(&challenge.nonce);
     let hello = serialize_hello(identity.public_key(), &challenge.nonce, &signature);
+    let started = std::time::Instant::now();
     write_line(&mut writer, &hello, timeouts.handshake).await?;
     let hello_line = frames
         .next(
@@ -399,9 +451,10 @@ async fn connect_and_hello(
             "The server did not answer the hello in time.",
         )
         .await?;
+    let elapsed = started.elapsed();
     let server_hello = parse_server_hello(&hello_line)?;
     frames.set_line_limit(server_hello.capabilities().line_cap());
-    Ok((frames, writer, server_hello))
+    Ok((frames, writer, server_hello, elapsed))
 }
 
 pub async fn fetch_commands(
@@ -489,6 +542,40 @@ pub async fn download_file(
     destination: &std::path::Path,
     offset: Option<u64>,
 ) -> Result<u64, AppError> {
+    download_file_with_progress(local_port, identity, offer, destination, offset, |_| {}).await
+}
+
+pub async fn download_file_with_progress(
+    local_port: u16,
+    identity: &Identity,
+    offer: &crate::protocol::FileRef,
+    destination: &std::path::Path,
+    offset: Option<u64>,
+    on_progress: impl FnMut(u64),
+) -> Result<u64, AppError> {
+    download_file_with_timeout(
+        local_port,
+        identity,
+        offer,
+        destination,
+        offset,
+        DOWNLOAD_IDLE_TIMEOUT,
+        on_progress,
+    )
+    .await
+}
+
+/// Downloads with an explicit idle timeout; the production path uses 30 seconds.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_file_with_timeout(
+    local_port: u16,
+    identity: &Identity,
+    offer: &crate::protocol::FileRef,
+    destination: &std::path::Path,
+    offset: Option<u64>,
+    idle_timeout: Duration,
+    mut on_progress: impl FnMut(u64),
+) -> Result<u64, AppError> {
     use sha2::Digest;
     use std::io::Write;
 
@@ -528,7 +615,7 @@ pub async fn download_file(
     let mut position = start;
     loop {
         let line = frames
-            .next(DOWNLOAD_IDLE_TIMEOUT, "The file transfer stalled.")
+            .next(idle_timeout, "The file transfer stalled.")
             .await?;
         if let Some(message) = line_response_error(&line)? {
             return Err(AppError::new(
@@ -560,6 +647,7 @@ pub async fn download_file(
         file.write_all(&chunk.data)
             .map_err(|error| map_io_error(&error))?;
         position = next;
+        on_progress(position);
         if chunk.eof {
             break;
         }
@@ -572,8 +660,20 @@ pub async fn download_file(
         ));
     }
     if let Some(expected) = &offer.sha256 {
-        let bytes = std::fs::read(destination).map_err(|error| map_io_error(&error))?;
-        let digest = sha2::Sha256::digest(&bytes);
+        let mut file = std::fs::File::open(destination).map_err(|error| map_io_error(&error))?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            use std::io::Read;
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| map_io_error(&error))?;
+            if read == 0 {
+                break;
+            }
+            sha2::Digest::update(&mut hasher, &buffer[..read]);
+        }
+        let digest = sha2::Digest::finalize(hasher);
         if format!("{digest:x}") != *expected {
             let _ = std::fs::remove_file(destination);
             return Err(AppError::protocol(
