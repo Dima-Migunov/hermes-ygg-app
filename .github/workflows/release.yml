@@ -22,14 +22,14 @@ jobs:
     uses: ./.github/workflows/verify.yml
 
   build:
-    needs: check
+    needs: [check, verify]
     strategy:
       fail-fast: true
       matrix:
         include:
           - os: windows-latest
             target: x64
-          - os: macos-14
+          - os: macos-15
             target: arm64
           - os: ubuntu-24.04
             target: x64
