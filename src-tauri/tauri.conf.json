@@ -65,7 +65,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IHJlcGxhY2Ugd2l0aCB0aGUgSGVybWVzIFlnZyB1cGRhdGVyIHB1YmxpYyBrZXkK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUwMDcwNjhEQUQ5RjgzRkMKUldUOGc1K3RqUVlINEZJZzY0Z0N0K0tQTVlRQlRNYXVjMFd5NmVjRVFCNGdpTmorTTYxUWxjaWIK",
       "endpoints": [
         "https://github.com/Dima-Migunov/hermes-ygg-app/releases/latest/download/latest.json"
       ]
