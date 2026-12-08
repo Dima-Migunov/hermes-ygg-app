@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
-use crate::client::run_exchange;
+use crate::client::{
+    run_exchange, run_exchange_with_control, ui_response_channel, UiResponse, UiResponseSender,
+};
 use crate::errors::{AppError, ErrorCode};
 use crate::events::{EventSink, PromptEvent};
 use crate::identity::Identity;
@@ -20,6 +22,7 @@ pub struct PromptCoordinator {
     events: Arc<dyn EventSink>,
     busy: AtomicBool,
     in_flight: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    ui_control: Mutex<Option<UiResponseSender>>,
 }
 
 impl PromptCoordinator {
@@ -36,6 +39,7 @@ impl PromptCoordinator {
             events,
             busy: AtomicBool::new(false),
             in_flight: Mutex::new(None),
+            ui_control: Mutex::new(None),
         }
     }
 
@@ -109,6 +113,11 @@ impl PromptCoordinator {
         let assistant_for_callback = assistant_id.clone();
         let terminal = Arc::new(AtomicBool::new(false));
         let terminal_for_callback = Arc::clone(&terminal);
+        let (ui_control, ui_responses) = ui_response_channel();
+        *self
+            .ui_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ui_control);
 
         let handle = tauri::async_runtime::spawn(async move {
             let request_for_callback = request_id.clone();
@@ -116,57 +125,75 @@ impl PromptCoordinator {
             let sessions_for_callback = sessions.clone();
             let events_for_callback = Arc::clone(&events);
 
-            let result =
-                run_exchange(
-                    local_port,
-                    &identity,
-                    &session_id,
-                    &text,
-                    move |frame| match frame {
-                        ServerFrame::Start { .. } => {
-                            events_for_callback.prompt_event(PromptEvent::Start {
-                                request_id: request_for_callback.clone(),
-                                session_id: session_for_callback.clone(),
-                            });
-                        }
-                        ServerFrame::Delta { content } => {
-                            sessions_for_callback.append_delta(
+            let result = run_exchange_with_control(
+                local_port,
+                &identity,
+                &session_id,
+                &text,
+                crate::client::ExchangeTimeouts::default(),
+                move |frame| match frame {
+                    ServerFrame::Start { .. } => {
+                        events_for_callback.prompt_event(PromptEvent::Start {
+                            request_id: request_for_callback.clone(),
+                            session_id: session_for_callback.clone(),
+                        });
+                    }
+                    ServerFrame::Delta { content } => {
+                        sessions_for_callback.append_delta(
+                            &session_for_callback,
+                            &assistant_for_callback,
+                            &content,
+                        );
+                        events_for_callback.prompt_event(PromptEvent::Delta {
+                            request_id: request_for_callback.clone(),
+                            content,
+                        });
+                    }
+                    ServerFrame::Done { metadata } => {
+                        terminal_for_callback.store(true, Ordering::SeqCst);
+                        if let Some(metadata) = metadata {
+                            let _ = sessions_for_callback.set_message_metadata(
                                 &session_for_callback,
                                 &assistant_for_callback,
-                                &content,
+                                metadata,
                             );
-                            events_for_callback.prompt_event(PromptEvent::Delta {
-                                request_id: request_for_callback.clone(),
-                                content,
-                            });
                         }
-                        ServerFrame::Done => {
-                            terminal_for_callback.store(true, Ordering::SeqCst);
-                            let _ = sessions_for_callback
-                                .complete_assistant(&session_for_callback, &assistant_for_callback);
-                            events_for_callback.prompt_event(PromptEvent::Done {
-                                request_id: request_for_callback.clone(),
-                                session_id: session_for_callback.clone(),
-                            });
-                        }
-                        ServerFrame::Error { message } => {
-                            terminal_for_callback.store(true, Ordering::SeqCst);
-                            let _ = sessions_for_callback.fail_assistant(
+                        let _ = sessions_for_callback
+                            .complete_assistant(&session_for_callback, &assistant_for_callback);
+                        events_for_callback.prompt_event(PromptEvent::Done {
+                            request_id: request_for_callback.clone(),
+                            session_id: session_for_callback.clone(),
+                        });
+                    }
+                    ServerFrame::Error { message } => {
+                        terminal_for_callback.store(true, Ordering::SeqCst);
+                        let _ = sessions_for_callback.fail_assistant(
+                            &session_for_callback,
+                            &assistant_for_callback,
+                            ErrorCode::Server,
+                            &message,
+                        );
+                        events_for_callback.prompt_event(PromptEvent::Error {
+                            request_id: request_for_callback.clone(),
+                            session_id: session_for_callback.clone(),
+                            code: ErrorCode::Server,
+                            message,
+                        });
+                    }
+                    ServerFrame::Tool(call) => {
+                        if let Ok(value) = serde_json::to_value(&call) {
+                            let _ = sessions_for_callback.append_tool_call(
                                 &session_for_callback,
                                 &assistant_for_callback,
-                                ErrorCode::Server,
-                                &message,
+                                value,
                             );
-                            events_for_callback.prompt_event(PromptEvent::Error {
-                                request_id: request_for_callback.clone(),
-                                session_id: session_for_callback.clone(),
-                                code: ErrorCode::Server,
-                                message,
-                            });
                         }
-                    },
-                )
-                .await;
+                    }
+                    _ => {}
+                },
+                Some(ui_responses),
+            )
+            .await;
 
             if !terminal.load(Ordering::SeqCst) {
                 let error = result.err().unwrap_or_else(|| {
@@ -187,6 +214,10 @@ impl PromptCoordinator {
 
             events.history_changed();
             coordinator.busy.store(false, Ordering::SeqCst);
+            *coordinator
+                .ui_control
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             *coordinator
                 .in_flight
                 .lock()
@@ -237,11 +268,12 @@ impl PromptCoordinator {
             &text,
             |frame| match frame {
                 ServerFrame::Delta { content } => reply.push_str(&content),
-                ServerFrame::Done => done = true,
+                ServerFrame::Done { .. } => done = true,
                 ServerFrame::Error { message } => {
                     failure = Some(AppError::new(ErrorCode::Server, message));
                 }
                 ServerFrame::Start { .. } => {}
+                _ => {}
             },
         )
         .await;
@@ -257,6 +289,59 @@ impl PromptCoordinator {
             ));
         }
         Ok(reply)
+    }
+
+    /// Cancels the active turn by aborting its connection task.
+    pub fn cancel(&self) -> bool {
+        let handle = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(handle) = handle else {
+            return false;
+        };
+        handle.abort();
+        *self
+            .ui_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.sessions.interrupt_streaming();
+        self.busy.store(false, Ordering::SeqCst);
+        self.events.history_changed();
+        true
+    }
+
+    /// Sends one correlated UI answer on the active prompt connection.
+    pub fn respond_ui(
+        &self,
+        request_id: &str,
+        tool_call_id: &str,
+        response_type: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), AppError> {
+        let sender = self
+            .ui_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new(ErrorCode::Busy, "No prompt is waiting for a UI response.")
+            })?;
+        sender
+            .send(UiResponse {
+                request_id: request_id.to_owned(),
+                tool_call_id: tool_call_id.to_owned(),
+                response_type: response_type.to_owned(),
+                payload,
+            })
+            .map_err(|_| {
+                AppError::new(
+                    ErrorCode::ConnectionClosed,
+                    "The prompt connection is no longer active.",
+                )
+            })
     }
 
     pub async fn shutdown(&self) {

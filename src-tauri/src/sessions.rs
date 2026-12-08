@@ -12,6 +12,8 @@ use crate::storage::atomic_file;
 
 pub const FALLBACK_TITLE: &str = "New chat";
 pub const TITLE_LIMIT: usize = 60;
+pub const PROMPT_HISTORY_LIMIT: usize = 100;
+pub const MAX_ATTACHMENT_BYTES: usize = crate::protocol::MAX_ATTACHMENT_BYTES as usize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +48,12 @@ pub struct StoredMessage {
     pub status: MessageStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<StoredError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_state: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +63,26 @@ pub struct SessionSummary {
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionIndex {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    #[serde(default)]
+    pub sessions: Vec<SessionSummary>,
+}
+
+impl Default for SessionIndex {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            active_session_id: None,
+            sessions: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +98,15 @@ struct SessionDocument {
     title: String,
     created_at: String,
     updated_at: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    custom_title: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompt_history: Vec<String>,
     messages: Vec<StoredMessage>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl SessionDocument {
@@ -185,6 +221,22 @@ impl SessionStore {
         } else if inner.active.is_none() {
             inner.active = newest_id(&inner.documents);
         }
+        let index = load_index(&inner.directory);
+        match index {
+            Ok(Some(saved)) => {
+                if saved
+                    .active_session_id
+                    .as_deref()
+                    .is_some_and(|id| inner.documents.contains_key(id))
+                {
+                    inner.active = saved.active_session_id.clone();
+                }
+            }
+            Ok(None) => persist_index(&inner)?,
+            Err(()) => inner.warnings.push(
+                "The chat history index could not be read; it was left untouched.".to_owned(),
+            ),
+        }
         Ok(())
     }
 
@@ -213,6 +265,68 @@ impl SessionStore {
         Ok(summary)
     }
 
+    pub fn rename(&self, session_id: &str, title: &str) -> Result<SessionSummary, AppError> {
+        validate_id(session_id)?;
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > TITLE_LIMIT {
+            return Err(AppError::configuration(
+                "The title must be 1-60 characters.",
+            ));
+        }
+        let mut inner = self.lock();
+        let timestamp = now_iso();
+        let document = inner
+            .documents
+            .get_mut(session_id)
+            .ok_or_else(|| AppError::not_found("That chat does not exist."))?;
+        document.title = title.to_owned();
+        document.custom_title = true;
+        document.updated_at = timestamp;
+        let summary = document.summary();
+        persist(&inner, session_id)?;
+        Ok(summary)
+    }
+
+    /// Deletes one session and returns the active session after removal.
+    pub fn delete(&self, session_id: &str) -> Result<SessionSummary, AppError> {
+        validate_id(session_id)?;
+        let mut inner = self.lock();
+        if inner.documents.remove(session_id).is_none() {
+            return Err(AppError::not_found("That chat does not exist."));
+        }
+        let attachments = attachments_path(&inner.directory, session_id);
+        let _ = std::fs::remove_dir_all(&attachments);
+        let path = session_path(&inner.directory, session_id);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(AppError::internal(format!(
+                    "The chat history could not be deleted ({}).",
+                    error.kind()
+                )))
+            }
+        }
+        if inner.active.as_deref() == Some(session_id) {
+            inner.active = newest_id(&inner.documents);
+        }
+        if inner.documents.is_empty() {
+            let document = new_document();
+            let id = document.id.clone();
+            inner.documents.insert(id.clone(), document);
+            inner.active = Some(id.clone());
+            persist(&inner, &id)?;
+        } else {
+            persist_index(&inner)?;
+        }
+        inner
+            .active
+            .as_ref()
+            .and_then(|id| inner.documents.get(id))
+            .map(SessionDocument::summary)
+            .ok_or_else(|| AppError::internal("The active chat could not be selected."))
+    }
+
     pub fn activate(&self, session_id: &str) -> Result<SessionSnapshot, AppError> {
         validate_id(session_id)?;
         let mut inner = self.lock();
@@ -222,6 +336,7 @@ impl SessionStore {
             .map(SessionDocument::snapshot)
             .ok_or_else(|| AppError::not_found("That chat does not exist."))?;
         inner.active = Some(session_id.to_owned());
+        persist_index(&inner)?;
         Ok(snapshot)
     }
 
@@ -232,6 +347,16 @@ impl SessionStore {
             .documents
             .get(session_id)
             .map(SessionDocument::snapshot)
+            .ok_or_else(|| AppError::not_found("That chat does not exist."))
+    }
+
+    pub fn prompt_history(&self, session_id: &str) -> Result<Vec<String>, AppError> {
+        validate_id(session_id)?;
+        let inner = self.lock();
+        inner
+            .documents
+            .get(session_id)
+            .map(|document| document.prompt_history.clone())
             .ok_or_else(|| AppError::not_found("That chat does not exist."))
     }
 
@@ -268,10 +393,20 @@ impl SessionStore {
             created_at: timestamp.clone(),
             status: MessageStatus::Complete,
             error: None,
+            metadata: None,
+            tool_calls: None,
+            ui_state: None,
         };
+        if document.prompt_history.last().map(String::as_str) != Some(text) {
+            document.prompt_history.push(text.to_owned());
+            if document.prompt_history.len() > PROMPT_HISTORY_LIMIT {
+                let excess = document.prompt_history.len() - PROMPT_HISTORY_LIMIT;
+                document.prompt_history.drain(..excess);
+            }
+        }
         document.messages.push(message.clone());
         document.updated_at = timestamp;
-        if is_first_user_message {
+        if is_first_user_message && !document.custom_title {
             document.title = derive_title(text);
         }
         persist(&inner, session_id)?;
@@ -293,6 +428,9 @@ impl SessionStore {
             created_at: timestamp.clone(),
             status: MessageStatus::Streaming,
             error: None,
+            metadata: None,
+            tool_calls: None,
+            ui_state: None,
         };
         document.messages.push(message.clone());
         document.updated_at = timestamp;
@@ -314,6 +452,100 @@ impl SessionStore {
         };
         message.content.push_str(content);
         document.updated_at = now_iso();
+    }
+
+    /// Attaches bounded response metadata to a message; malformed data is dropped.
+    pub fn set_message_metadata(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        metadata: serde_json::Value,
+    ) -> Result<(), AppError> {
+        if !metadata.is_object() {
+            return Ok(());
+        }
+        let size = serde_json::to_vec(&metadata)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        if size > crate::protocol::MAX_METADATA_BYTES {
+            return Ok(());
+        }
+        self.update_message(session_id, message_id, |message| {
+            message.metadata = Some(metadata);
+        })
+    }
+
+    /// Appends one bounded tool-call record to a message.
+    pub fn append_tool_call(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        call: serde_json::Value,
+    ) -> Result<(), AppError> {
+        if !call.is_object() {
+            return Ok(());
+        }
+        self.update_message(session_id, message_id, |message| {
+            let mut calls = match message.tool_calls.take() {
+                Some(serde_json::Value::Array(calls)) => calls,
+                _ => Vec::new(),
+            };
+            if calls.len() >= 100 {
+                return;
+            }
+            calls.push(call);
+            let candidate = serde_json::Value::Array(calls);
+            if serde_json::to_vec(&candidate)
+                .map(|bytes| bytes.len() > 256 * 1024)
+                .unwrap_or(true)
+            {
+                return;
+            }
+            message.tool_calls = Some(candidate);
+        })
+    }
+
+    /// Stores bounded UI state with the message.
+    pub fn set_ui_state(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        state: serde_json::Value,
+    ) -> Result<(), AppError> {
+        if !state.is_object() {
+            return Ok(());
+        }
+        if serde_json::to_vec(&state)
+            .map(|bytes| bytes.len() > 256 * 1024)
+            .unwrap_or(true)
+        {
+            return Ok(());
+        }
+        self.update_message(session_id, message_id, |message| {
+            message.ui_state = Some(state);
+        })
+    }
+
+    fn update_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        update: impl FnOnce(&mut StoredMessage),
+    ) -> Result<(), AppError> {
+        validate_id(session_id)?;
+        let mut inner = self.lock();
+        let document = inner
+            .documents
+            .get_mut(session_id)
+            .ok_or_else(|| AppError::not_found("That chat does not exist."))?;
+        let message = document
+            .messages
+            .iter_mut()
+            .find(|message| message.id == message_id)
+            .ok_or_else(|| AppError::not_found("That message does not exist."))?;
+        update(message);
+        document.updated_at = now_iso();
+        persist(&inner, session_id)
     }
 
     pub fn complete_assistant(&self, session_id: &str, message_id: &str) -> Result<(), AppError> {
@@ -435,6 +667,8 @@ fn new_document() -> SessionDocument {
         title: FALLBACK_TITLE.to_owned(),
         created_at: timestamp.clone(),
         updated_at: timestamp,
+        custom_title: false,
+        prompt_history: Vec::new(),
         messages: Vec::new(),
     }
 }
@@ -459,7 +693,126 @@ fn persist(inner: &Inner, session_id: &str) -> Result<(), AppError> {
                 error.kind()
             ))
         },
-    )
+    )?;
+    persist_index(inner)
+}
+
+pub fn attachments_path(directory: &Path, session_id: &str) -> PathBuf {
+    directory.join("attachments").join(session_id)
+}
+
+impl SessionStore {
+    /// Stores attachment bytes under the session's private directory.
+    pub fn save_attachment(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, AppError> {
+        validate_id(session_id)?;
+        if !attachment_id.is_empty()
+            && attachment_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            && attachment_id.len() <= 64
+        {
+        } else {
+            return Err(AppError::configuration("Invalid attachment id."));
+        }
+        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(AppError::configuration("Invalid attachment size."));
+        }
+        let inner = self.lock();
+        if !inner.documents.contains_key(session_id) {
+            return Err(AppError::not_found("That chat does not exist."));
+        }
+        let directory = attachments_path(&inner.directory, session_id);
+        atomic_file::prepare_private_dir(&directory).map_err(|error| {
+            AppError::internal(format!(
+                "The attachment directory could not be prepared ({}).",
+                error.kind()
+            ))
+        })?;
+        let path = directory.join(format!("{attachment_id}.bin"));
+        atomic_file::write_private(&path, bytes).map_err(|error| {
+            AppError::internal(format!(
+                "The attachment could not be saved ({}).",
+                error.kind()
+            ))
+        })?;
+        Ok(path)
+    }
+
+    /// Reads at most `max_bytes` of a stored attachment.
+    pub fn read_attachment(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AppError> {
+        validate_id(session_id)?;
+        if attachment_id.is_empty()
+            || attachment_id.len() > 64
+            || !attachment_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(AppError::configuration("Invalid attachment id."));
+        }
+        let inner = self.lock();
+        if !inner.documents.contains_key(session_id) {
+            return Err(AppError::not_found("That chat does not exist."));
+        }
+        let path =
+            attachments_path(&inner.directory, session_id).join(format!("{attachment_id}.bin"));
+        let bytes = atomic_file::read_private(&path)
+            .map_err(|_| AppError::not_found("That attachment does not exist."))?;
+        if bytes.len() > max_bytes {
+            return Err(AppError::configuration(
+                "The attachment exceeds the preview limit.",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+fn persist_index(inner: &Inner) -> Result<(), AppError> {
+    let mut sessions: Vec<SessionSummary> = inner
+        .documents
+        .values()
+        .map(SessionDocument::summary)
+        .collect();
+    sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    let index = SessionIndex {
+        version: 1,
+        active_session_id: inner.active.clone(),
+        sessions,
+    };
+    let bytes = serde_json::to_vec_pretty(&index)
+        .map_err(|_| AppError::internal("The chat history index could not be encoded."))?;
+    atomic_file::write_private(&index_path(&inner.directory), &bytes).map_err(|error| {
+        AppError::internal(format!(
+            "The chat history index could not be saved ({}).",
+            error.kind()
+        ))
+    })
+}
+
+fn load_index(directory: &Path) -> Result<Option<SessionIndex>, ()> {
+    let path = index_path(directory);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = atomic_file::read_private(&path).map_err(|_| ())?;
+    let parsed: SessionIndex = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    if parsed.version != 1 {
+        return Err(());
+    }
+    Ok(Some(parsed))
+}
+
+pub fn index_path(directory: &Path) -> PathBuf {
+    directory.join("index.json")
 }
 
 pub fn session_path(directory: &Path, session_id: &str) -> PathBuf {
@@ -574,6 +927,224 @@ mod tests {
         for id in ["../escape", "a/b", "", "a..b"] {
             assert!(validate_id(id).is_err(), "{id:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn persists_metadata_tool_calls_and_ui_state_across_restart() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        let assistant = store
+            .begin_assistant_message(&session.id)
+            .expect("assistant");
+        store
+            .set_message_metadata(
+                &session.id,
+                &assistant.id,
+                serde_json::json!({
+                    "schema": 1,
+                    "generated_at": "2026-12-08T10:00:00.000Z",
+                    "latency_ms": 5
+                }),
+            )
+            .expect("metadata");
+        store
+            .append_tool_call(
+                &session.id,
+                &assistant.id,
+                serde_json::json!({"id": "c1", "name": "read_file"}),
+            )
+            .expect("tool");
+        store
+            .set_ui_state(
+                &session.id,
+                &assistant.id,
+                serde_json::json!({"open": true}),
+            )
+            .expect("ui");
+        // Malformed optional payloads are ignored, not fatal.
+        assert!(store
+            .set_message_metadata(&session.id, &assistant.id, serde_json::json!("bad"))
+            .is_ok());
+        store
+            .complete_assistant(&session.id, &assistant.id)
+            .expect("complete");
+
+        let restarted = SessionStore::new(dir.path());
+        restarted.initialize().expect("reload");
+        let message = restarted.get(&session.id).expect("snapshot").messages[0].clone();
+        assert_eq!(message.metadata.expect("metadata")["latency_ms"], 5);
+        assert_eq!(message.tool_calls.expect("tools")[0]["name"], "read_file");
+        assert_eq!(message.ui_state.expect("ui")["open"], true);
+    }
+
+    #[test]
+    fn stores_and_reads_session_attachments() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        store
+            .save_attachment(&session.id, "a1", b"hello")
+            .expect("save");
+        assert_eq!(
+            store
+                .read_attachment(&session.id, "a1", 1024)
+                .expect("read"),
+            b"hello"
+        );
+        assert!(store.read_attachment(&session.id, "missing", 1024).is_err());
+        assert!(store.read_attachment(&session.id, "a1", 2).is_err());
+        let long_id = "a".repeat(65);
+        for bad in ["../x", "a/b", "", long_id.as_str()] {
+            assert!(
+                store.save_attachment(&session.id, bad, b"x").is_err(),
+                "{bad:?} must be rejected"
+            );
+            assert!(store.read_attachment(&session.id, bad, 1024).is_err());
+        }
+        assert!(store.save_attachment("missing", "a1", b"x").is_err());
+        store.delete(&session.id).expect("delete");
+        assert!(!attachments_path(dir.path(), &session.id).exists());
+    }
+
+    #[test]
+    fn prompt_history_is_bounded_deduplicated_and_survives_restart() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        store.append_user_message(&session.id, "one").expect("one");
+        store.append_user_message(&session.id, "two").expect("two");
+        store.append_user_message(&session.id, "two").expect("dup");
+        for index in 0..PROMPT_HISTORY_LIMIT + 5 {
+            store
+                .append_user_message(&session.id, &format!("prompt {index}"))
+                .expect("bound");
+        }
+
+        let restarted = SessionStore::new(dir.path());
+        restarted.initialize().expect("reload");
+        let history = restarted.prompt_history(&session.id).expect("history");
+        assert_eq!(history.len(), PROMPT_HISTORY_LIMIT);
+        assert_eq!(history.last().map(String::as_str), Some("prompt 104"));
+        let snapshot = restarted.get(&session.id).expect("snapshot");
+        assert_eq!(snapshot.session.title, "one");
+    }
+
+    #[test]
+    fn rename_sets_a_custom_title_that_survives_new_messages() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        let renamed = store.rename(&session.id, "  Project X  ").expect("rename");
+        assert_eq!(renamed.title, "Project X");
+        store
+            .append_user_message(&session.id, "hello there")
+            .expect("append");
+        assert_eq!(
+            store.get(&session.id).expect("snapshot").session.title,
+            "Project X"
+        );
+        assert!(store.rename(&session.id, "  ").is_err());
+        assert!(store
+            .rename(&session.id, &"x".repeat(TITLE_LIMIT + 1))
+            .is_err());
+    }
+
+    #[test]
+    fn delete_removes_the_file_and_selects_the_most_recent_remaining() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let first = store.list()[0].id.clone();
+        let second = store.create().expect("create").id;
+        store
+            .append_user_message(&first, "older")
+            .expect("append first");
+        store
+            .append_user_message(&second, "newer")
+            .expect("append second");
+
+        let active = store.delete(&second).expect("delete");
+        assert_eq!(active.id, first);
+        assert_eq!(store.list().len(), 1);
+        assert!(!session_path(dir.path(), &second).exists());
+
+        let recreated = store.delete(&first).expect("delete last");
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(recreated.id, store.list()[0].id);
+        assert!(store.delete("missing").is_err());
+    }
+
+    #[test]
+    fn loads_the_current_release_shape_and_writes_an_index() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("legacy.json");
+        let legacy = serde_json::json!({
+            "id": "legacy",
+            "title": "Legacy chat",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-02T00:00:00.000Z",
+            "messages": [{
+                "id": "m1",
+                "role": "user",
+                "content": "hello",
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "status": "complete",
+                "futureField": {"ignored": true}
+            }],
+            "futureDocumentField": 1
+        });
+        atomic_file::write_private(&path, &serde_json::to_vec(&legacy).expect("legacy"))
+            .expect("write");
+
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let snapshot = store.get("legacy").expect("legacy");
+        assert_eq!(snapshot.messages[0].content, "hello");
+        assert_eq!(snapshot.session.title, "Legacy chat");
+        let index: SessionIndex =
+            serde_json::from_slice(&std::fs::read(index_path(dir.path())).expect("index"))
+                .expect("index json");
+        assert!(index.sessions.iter().any(|session| session.id == "legacy"));
+    }
+
+    #[test]
+    fn restores_the_active_session_from_the_index() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let first = store.list()[0].id.clone();
+        let second = store.create().expect("create").id;
+        store.activate(&first).expect("activate");
+
+        let restarted = SessionStore::new(dir.path());
+        restarted.initialize().expect("reload");
+        assert_eq!(
+            restarted.snapshot_of_active().expect("active").session.id,
+            first
+        );
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn preserves_a_corrupt_index_and_reports_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let path = index_path(dir.path());
+        atomic_file::write_private(&path, b"not json").expect("write");
+
+        let restarted = SessionStore::new(dir.path());
+        restarted.initialize().expect("reload");
+        assert_eq!(std::fs::read(&path).expect("preserved"), b"not json");
+        assert!(restarted
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("index")));
     }
 
     #[test]

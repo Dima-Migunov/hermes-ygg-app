@@ -1,27 +1,16 @@
 import type { ConnectionStatus } from '@shared/protocol'
+import { connectionStatusLabel } from '../connection'
 
-const LABELS: Record<ConnectionStatus['state'], string> = {
-  disconnected: 'Disconnected',
-  connecting: 'Connecting',
-  connected: 'Connected',
-  error: 'Connection error',
-}
-
-export function StatusIndicator({
-  status,
-  compact = false,
-}: {
-  status: ConnectionStatus
-  compact?: boolean
-}): React.JSX.Element {
+export function StatusIndicator({ status }: { status: ConnectionStatus }) {
   return (
-    <span
-      className={`status status-${status.state}${compact ? ' status-compact' : ''}`}
-      role="status"
-      title={status.message ?? LABELS[status.state]}
-    >
-      <span className="status-dot" aria-hidden />
-      <span className="status-label">{LABELS[status.state]}</span>
-    </span>
+    <div className="status" role="status" aria-live="polite">
+      <span className={`status-dot status-dot--${status.state}`} aria-hidden="true" />
+      <span className="status-label">{connectionStatusLabel(status)}</span>
+      {status.message ? (
+        <span className="status-message" title={status.message}>
+          {status.message}
+        </span>
+      ) : null}
+    </div>
   )
 }

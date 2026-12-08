@@ -1,44 +1,58 @@
-import { ArrowLeft } from 'lucide-react'
-import type { ClientConfig, ConnectionStatus, Identity } from '@shared/protocol'
+import { useEffect, useRef, type RefObject } from 'react'
+import type { ClientConfig, ConnectionStatus } from '@shared/protocol'
+import { AppearancePanel } from './AppearancePanel'
 import { SettingsPanel } from './SettingsPanel'
+import { StatusIndicator } from './StatusIndicator'
+import { Button } from '@/components/ui/button'
+
+interface SettingsPageProps {
+  identityNodeId: string | null
+  config: ClientConfig | null
+  status: ConnectionStatus
+  onSaveConnect: (config: ClientConfig) => Promise<ClientConfig>
+  onCopy: (text: string) => Promise<void>
+  onBack: () => void
+  headingRef?: RefObject<HTMLHeadingElement | null>
+}
 
 export function SettingsPage({
-  identity,
+  identityNodeId,
   config,
   status,
+  onSaveConnect,
+  onCopy,
   onBack,
-  onSaveTicket,
-  onConnect,
-  onDisconnect,
-}: {
-  identity: Identity | null
-  config: ClientConfig
-  status: ConnectionStatus
-  onBack: () => void
-  onSaveTicket: (ticket: string) => Promise<string | null>
-  onConnect: () => void
-  onDisconnect: () => void
-}): React.JSX.Element {
+  headingRef,
+}: SettingsPageProps) {
+  const localHeadingRef = useRef<HTMLHeadingElement>(null)
+
+  useEffect(() => {
+    (headingRef ?? localHeadingRef).current?.focus()
+  }, [headingRef])
+
   return (
-    <div className="workspace settings-page">
-      <header className="workspace-header">
-        <button type="button" className="back-button" onClick={onBack} aria-label="Back to chat">
-          <ArrowLeft size={16} aria-hidden />
-          Back
-        </button>
-        <div>
-          <h1>Settings</h1>
-          <p className="workspace-subtitle">Connection, identity, and server ticket</p>
+    <section className="settings-page" aria-labelledby="settings-page-heading">
+      <div className="settings-page-content">
+        <div className="settings-page-header">
+          <Button type="button" className="secondary-button" onClick={onBack}>
+            Back
+          </Button>
+          <h2 id="settings-page-heading" ref={headingRef ?? localHeadingRef} tabIndex={-1}>
+            Settings
+          </h2>
         </div>
-      </header>
-      <SettingsPanel
-        identity={identity}
-        config={config}
-        status={status}
-        onSaveTicket={onSaveTicket}
-        onConnect={onConnect}
-        onDisconnect={onDisconnect}
-      />
-    </div>
+
+        <StatusIndicator status={status} />
+
+        <SettingsPanel
+          identityNodeId={identityNodeId}
+          config={config}
+          onSaveConnect={onSaveConnect}
+          onCopy={onCopy}
+        />
+
+        <AppearancePanel />
+      </div>
+    </section>
   )
 }

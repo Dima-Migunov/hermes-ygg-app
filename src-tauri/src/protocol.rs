@@ -5,10 +5,30 @@ use crate::errors::{AppError, ALLOWLIST_HINT};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 65_536;
-pub const HELLO_FEATURES: &[&str] = &[];
+pub const MAX_UI_FRAME_BYTES: usize = 262_144;
+pub const MAX_TOOL_FRAME_BYTES: usize = 16_384;
+pub const MAX_METADATA_BYTES: usize = 4_096;
 pub const SESSION_ID_CHARS: usize = 128;
 
-pub const ERROR_VALUES: [&str; 10] = [
+pub const MODELS_FEATURE: &str = "models";
+pub const COMMANDS_FEATURE: &str = "commands";
+pub const ATTACHMENTS_FEATURE: &str = "attachments";
+pub const GENERATIVE_UI_FEATURE: &str = "generative-ui";
+pub const UI_CONTROL_FEATURE: &str = "ui-control";
+pub const SESSION_DELETE_FEATURE: &str = "session-delete";
+pub const FILE_TRANSFER_FEATURE: &str = "file-transfer";
+
+pub const CLIENT_FEATURES: &[&str] = &[
+    MODELS_FEATURE,
+    COMMANDS_FEATURE,
+    ATTACHMENTS_FEATURE,
+    GENERATIVE_UI_FEATURE,
+    UI_CONTROL_FEATURE,
+    SESSION_DELETE_FEATURE,
+    FILE_TRANSFER_FEATURE,
+];
+
+pub const ERROR_VALUES: [&str; 16] = [
     "invalid_prompt",
     "protocol_unsupported",
     "prompt_too_large",
@@ -19,7 +39,59 @@ pub const ERROR_VALUES: [&str; 10] = [
     "response_too_large",
     "timeout",
     "internal_error",
+    "command_catalog_unavailable",
+    "invalid_attachment",
+    "attachment_too_large",
+    "attachment_rejected",
+    "file_unavailable",
+    "session_delete_unavailable",
 ];
+
+pub const MAX_ATTACHMENTS: usize = 10;
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_ATTACHMENT_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+pub const ATTACHMENT_CHUNK_BYTES: usize = 36 * 1024;
+pub const FILE_DATA_CHUNK_BYTES: usize = 36 * 1024;
+pub const MAX_FILE_OFFER_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+pub const MAX_FILE_NAME_CHARS: usize = 255;
+pub const MAX_FILE_MIME_CHARS: usize = 255;
+
+pub const UI_TOOL_MODES: [&str; 3] = ["present", "prompt_user", "render_spec"];
+pub const UI_RESPONSE_TYPES: [&str; 2] = ["answer", "spec_validation"];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub models: bool,
+    pub commands: bool,
+    pub attachments: bool,
+    pub generative_ui: bool,
+    pub ui_control: bool,
+    pub session_delete: bool,
+    pub file_transfer: bool,
+}
+
+impl Capabilities {
+    pub fn from_features(features: &[String]) -> Self {
+        let has = |name: &str| features.iter().any(|feature| feature == name);
+        Self {
+            models: has(MODELS_FEATURE),
+            commands: has(COMMANDS_FEATURE),
+            attachments: has(ATTACHMENTS_FEATURE),
+            generative_ui: has(GENERATIVE_UI_FEATURE),
+            ui_control: has(UI_CONTROL_FEATURE),
+            session_delete: has(SESSION_DELETE_FEATURE),
+            file_transfer: has(FILE_TRANSFER_FEATURE),
+        }
+    }
+
+    pub fn line_cap(&self) -> usize {
+        if self.ui_control {
+            MAX_UI_FRAME_BYTES
+        } else {
+            MAX_FRAME_BYTES
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -79,7 +151,6 @@ pub struct ServerHello {
     pub features: Vec<String>,
 }
 
-pub const MODELS_FEATURE: &str = "models";
 pub const MAX_MODEL_PROVIDERS: usize = 100;
 pub const MAX_MODELS_PER_PROVIDER: usize = 500;
 pub const MAX_MODEL_IDS: usize = 5_000;
@@ -88,6 +159,37 @@ pub const MAX_MODEL_PROVIDER_NAME_CHARS: usize = 200;
 pub const MAX_MODEL_ID_CHARS: usize = 256;
 pub const MAX_MODEL_CURRENT_CHARS: usize = 256;
 pub const MAX_MODEL_TOTAL: u64 = 1_000_000;
+
+pub const MAX_COMMANDS: usize = 200;
+pub const MAX_COMMAND_NAME_CHARS: usize = 64;
+pub const MAX_COMMAND_DESCRIPTION_CHARS: usize = 300;
+pub const MAX_COMMAND_CATEGORY_CHARS: usize = 64;
+pub const MAX_COMMAND_ARGS_HINT_CHARS: usize = 512;
+pub const MAX_COMMAND_ALIASES: usize = 16;
+pub const MAX_COMMAND_SUBCOMMANDS: usize = 64;
+pub const COMMAND_ARGUMENT_MODES: [&str; 3] = ["options", "text", "mixed"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandEntry {
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argument_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subcommands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandCatalog {
+    pub commands: Vec<CommandEntry>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +214,10 @@ impl ServerHello {
         self.features
             .iter()
             .any(|feature| feature == MODELS_FEATURE)
+    }
+
+    pub fn capabilities(&self) -> Capabilities {
+        Capabilities::from_features(&self.features)
     }
 }
 
@@ -228,12 +334,57 @@ pub fn parse_model_catalog(line: &str) -> Result<ModelCatalog, AppError> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: Value,
+    pub truncated: bool,
+    pub mode: Option<String>,
+    pub title: Option<String>,
+    pub display: Option<String>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolControl {
+    pub request_id: String,
+    pub tool_call_id: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRef {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ServerFrame {
-    Start { session_id: String },
-    Delta { content: String },
-    Done,
-    Error { message: String },
+    Start {
+        session_id: String,
+    },
+    Delta {
+        content: String,
+    },
+    Tool(ToolCall),
+    ToolWait(ToolControl),
+    ToolResult(ToolControl),
+    FileRef(FileRef),
+    Done {
+        metadata: Option<Value>,
+    },
+    Error {
+        message: String,
+    },
+    /// A well-formed frame this client does not recognize; ignored.
+    Unknown,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +404,16 @@ struct PromptFrame<'a> {
     kind: &'static str,
     session_id: &'a str,
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachments: Option<Vec<AttachmentMeta<'a>>>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct AttachmentMeta<'a> {
+    id: &'a str,
+    name: &'a str,
+    mime: &'a str,
+    size: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -356,6 +517,182 @@ pub fn parse_server_hello(line: &str) -> Result<ServerHello, AppError> {
     })
 }
 
+fn parse_command_entry(value: &Value) -> Option<CommandEntry> {
+    let record = value.as_object()?;
+    let name = record.get("name")?.as_str()?;
+    if name.is_empty() || name.chars().count() > MAX_COMMAND_NAME_CHARS {
+        return None;
+    }
+    let description = record
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let category = record.get("category").and_then(Value::as_str).unwrap_or("");
+    let args_hint = record
+        .get("args_hint")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if description.chars().count() > MAX_COMMAND_DESCRIPTION_CHARS
+        || category.chars().count() > MAX_COMMAND_CATEGORY_CHARS
+        || args_hint.chars().count() > MAX_COMMAND_ARGS_HINT_CHARS
+    {
+        return None;
+    }
+    let argument_mode = match record.get("argument_mode").and_then(Value::as_str) {
+        Some(mode) if COMMAND_ARGUMENT_MODES.contains(&mode) => Some(mode.to_owned()),
+        Some(_) => return None,
+        None => None,
+    };
+    let names = |key: &str, limit: usize| -> Vec<String> {
+        record
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .take(limit)
+                    .filter_map(Value::as_str)
+                    .filter(|value| {
+                        !value.is_empty() && value.chars().count() <= MAX_COMMAND_NAME_CHARS
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Some(CommandEntry {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        category: category.to_owned(),
+        argument_mode,
+        args_hint: (!args_hint.is_empty()).then(|| args_hint.to_owned()),
+        aliases: names("aliases", MAX_COMMAND_ALIASES),
+        subcommands: names("subcommands", MAX_COMMAND_SUBCOMMANDS),
+    })
+}
+
+pub fn parse_command_catalog(line: &str) -> Result<CommandCatalog, AppError> {
+    let response: Value = serde_json::from_str(line)
+        .map_err(|_| AppError::protocol("The server returned an invalid command catalog."))?;
+    match response.get("type").and_then(Value::as_str) {
+        Some("commands") => {}
+        Some("error") => {
+            let message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("The server could not provide a command catalog.");
+            return Err(AppError::new(
+                crate::errors::ErrorCode::Server,
+                map_server_error(message),
+            ));
+        }
+        _ => {
+            return Err(AppError::protocol(
+                "The server returned an invalid command catalog.",
+            ))
+        }
+    }
+    let rows = response
+        .get("commands")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::protocol("The server returned an invalid command catalog."))?;
+    Ok(CommandCatalog {
+        commands: rows
+            .iter()
+            .take(MAX_COMMANDS)
+            .filter_map(parse_command_entry)
+            .collect(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileData {
+    pub file_id: String,
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub eof: bool,
+}
+
+pub fn parse_file_data(line: &str) -> Result<FileData, AppError> {
+    use base64::Engine;
+    let response: Value = serde_json::from_str(line)
+        .map_err(|_| AppError::protocol("The server returned an invalid file chunk."))?;
+    if response.get("type").and_then(Value::as_str) == Some("error") {
+        let message = response
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("file_unavailable");
+        return Err(AppError::new(
+            crate::errors::ErrorCode::Server,
+            map_server_error(message),
+        ));
+    }
+    if response.get("type").and_then(Value::as_str) != Some("file_data") {
+        return Err(AppError::protocol(
+            "The server returned an invalid file chunk.",
+        ));
+    }
+    let file_id = response
+        .get("file_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .ok_or_else(|| AppError::protocol("The file chunk is missing its id."))?;
+    let offset = response
+        .get("offset")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| AppError::protocol("The file chunk is missing its offset."))?;
+    let encoded = response
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::protocol("The file chunk is missing its data."))?;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| AppError::protocol("The file chunk is not valid base64."))?;
+    if data.len() > FILE_DATA_CHUNK_BYTES {
+        return Err(AppError::protocol("The file chunk is too large."));
+    }
+    let eof = response
+        .get("eof")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| AppError::protocol("The file chunk is missing its end flag."))?;
+    Ok(FileData {
+        file_id: file_id.to_owned(),
+        offset,
+        data,
+        eof,
+    })
+}
+
+pub fn parse_delete_response(line: &str) -> Result<bool, AppError> {
+    let response: Value = serde_json::from_str(line)
+        .map_err(|_| AppError::protocol("The server returned an invalid deletion response."))?;
+    match response.get("type").and_then(Value::as_str) {
+        Some("delete_session") => {
+            response
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    AppError::protocol("The server deletion response is missing its result.")
+                })
+        }
+        Some("error") => {
+            let message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("The server could not delete the session.");
+            let code = if message == "session_busy" {
+                crate::errors::ErrorCode::Busy
+            } else {
+                crate::errors::ErrorCode::Server
+            };
+            Err(AppError::new(code, map_server_error(message)))
+        }
+        _ => Err(AppError::protocol(
+            "The server returned an invalid deletion response.",
+        )),
+    }
+}
+
 fn parse_error_message(line: &str) -> Result<String, AppError> {
     let value: Value = serde_json::from_str(line)
         .map_err(|_| AppError::protocol("The server error frame is malformed."))?;
@@ -366,8 +703,145 @@ fn parse_error_message(line: &str) -> Result<String, AppError> {
         .ok_or_else(|| AppError::protocol("The server error frame is missing its message."))
 }
 
+fn frame_cap(kind: &str) -> usize {
+    match kind {
+        "tool" | "tool_wait" | "tool_result" => MAX_UI_FRAME_BYTES,
+        _ => MAX_FRAME_BYTES,
+    }
+}
+
+fn parse_tool(record: &serde_json::Map<String, Value>) -> ServerFrame {
+    let Some(name) = record.get("name").and_then(Value::as_str) else {
+        return ServerFrame::Unknown;
+    };
+    if name.is_empty() {
+        return ServerFrame::Unknown;
+    }
+    let Some(arguments) = record.get("arguments") else {
+        return ServerFrame::Unknown;
+    };
+    if !arguments.is_object() {
+        return ServerFrame::Unknown;
+    }
+    let mode = record
+        .get("mode")
+        .and_then(Value::as_str)
+        .filter(|mode| UI_TOOL_MODES.contains(mode))
+        .map(str::to_owned);
+    ServerFrame::Tool(ToolCall {
+        id: record.get("id").and_then(Value::as_str).map(str::to_owned),
+        name: name.to_owned(),
+        arguments: arguments.clone(),
+        truncated: record
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        mode,
+        title: record
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        display: record
+            .get("display")
+            .and_then(Value::as_str)
+            .filter(|value| matches!(*value, "inline" | "standalone"))
+            .map(str::to_owned),
+        request_id: record
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+fn parse_tool_control(record: &serde_json::Map<String, Value>) -> Option<ToolControl> {
+    let request_id = record.get("request_id")?.as_str()?;
+    let tool_call_id = record.get("tool_call_id")?.as_str()?;
+    let mode = record.get("mode")?.as_str()?;
+    if request_id.is_empty() || tool_call_id.is_empty() || !UI_TOOL_MODES.contains(&mode) {
+        return None;
+    }
+    Some(ToolControl {
+        request_id: request_id.to_owned(),
+        tool_call_id: tool_call_id.to_owned(),
+        mode: mode.to_owned(),
+    })
+}
+
+fn valid_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_FILE_NAME_CHARS
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.chars().any(|character| character.is_control())
+}
+
+pub fn validate_file_ref(frame: &Value) -> Option<FileRef> {
+    let record = frame.as_object()?;
+    if record.get("type").and_then(Value::as_str) != Some("file_ref") {
+        return None;
+    }
+    let id = record.get("id")?.as_str()?;
+    if id.is_empty()
+        || id.chars().count() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return None;
+    }
+    let name = record.get("name")?.as_str()?;
+    if !valid_file_name(name) {
+        return None;
+    }
+    let mime = record.get("mime")?.as_str()?;
+    if mime.is_empty()
+        || mime.chars().count() > MAX_FILE_MIME_CHARS
+        || mime.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let size = record.get("size")?.as_u64()?;
+    if size == 0 || size > MAX_FILE_OFFER_BYTES {
+        return None;
+    }
+    let sha256 = record.get("sha256").and_then(Value::as_str);
+    if let Some(digest) = sha256 {
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    Some(FileRef {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        mime: mime.to_owned(),
+        size,
+        sha256: sha256.map(str::to_owned),
+    })
+}
+
+pub fn clean_metadata(metadata: &Value) -> Option<Value> {
+    let record = metadata.as_object()?;
+    record.get("schema")?.as_i64()?;
+    let generated_at = record.get("generated_at")?.as_str()?;
+    if !generated_at.ends_with('Z') {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(generated_at).ok()?;
+    record.get("latency_ms")?.as_u64()?;
+    let encoded = serde_json::to_vec(metadata).ok()?;
+    (encoded.len() <= MAX_METADATA_BYTES).then(|| metadata.clone())
+}
+
 pub fn parse_server_frame(line: &str) -> Result<ServerFrame, AppError> {
     let kind = frame_type(line)?;
+    if line.len() > frame_cap(&kind) {
+        return Err(AppError::protocol(
+            "The server sent a frame above the connection's size limit.",
+        ));
+    }
     let value: Value = serde_json::from_str(line)
         .map_err(|_| AppError::protocol("The server frame is malformed."))?;
     let record = value
@@ -393,13 +867,31 @@ pub fn parse_server_frame(line: &str) -> Result<ServerFrame, AppError> {
                 content: content.to_owned(),
             })
         }
-        "done" => Ok(ServerFrame::Done),
+        "tool" => {
+            let frame = parse_tool(record);
+            if matches!(frame, ServerFrame::Tool(ref call) if call.mode.is_none())
+                && line.len() > MAX_TOOL_FRAME_BYTES
+            {
+                return Ok(ServerFrame::Unknown);
+            }
+            Ok(frame)
+        }
+        "tool_wait" => Ok(parse_tool_control(record)
+            .map(ServerFrame::ToolWait)
+            .unwrap_or(ServerFrame::Unknown)),
+        "tool_result" => Ok(parse_tool_control(record)
+            .map(ServerFrame::ToolResult)
+            .unwrap_or(ServerFrame::Unknown)),
+        "file_ref" => Ok(validate_file_ref(&value)
+            .map(ServerFrame::FileRef)
+            .unwrap_or(ServerFrame::Unknown)),
+        "done" => Ok(ServerFrame::Done {
+            metadata: record.get("metadata").and_then(clean_metadata),
+        }),
         "error" => Ok(ServerFrame::Error {
             message: parse_error_message(line)?,
         }),
-        other => Err(AppError::protocol(format!(
-            "The server sent an unexpected frame type: {other}."
-        ))),
+        _ => Ok(ServerFrame::Unknown),
     }
 }
 
@@ -410,7 +902,7 @@ pub fn serialize_hello(public_key: &str, nonce: &str, signature: &str) -> String
         pubkey: public_key,
         nonce,
         sig: signature,
-        features: HELLO_FEATURES,
+        features: CLIENT_FEATURES,
     };
     format!(
         "{}\n",
@@ -419,15 +911,91 @@ pub fn serialize_hello(public_key: &str, nonce: &str, signature: &str) -> String
 }
 
 pub fn serialize_prompt(session_id: &str, text: &str) -> Result<String, AppError> {
+    serialize_prompt_with_attachments(session_id, text, &[])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+pub fn validate_attachments(attachments: &[Attachment]) -> Result<(), AppError> {
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(AppError::configuration(
+            "Too many attachments: at most 10 files per prompt.",
+        ));
+    }
+    let mut total = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    for attachment in attachments {
+        if attachment.id.is_empty()
+            || attachment.id.len() > 64
+            || !attachment
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            || !seen.insert(&attachment.id)
+        {
+            return Err(AppError::configuration(
+                "Invalid or duplicate attachment id.",
+            ));
+        }
+        if !valid_file_name(&attachment.name) {
+            return Err(AppError::configuration("Invalid attachment name."));
+        }
+        if attachment.mime.is_empty()
+            || attachment.mime.chars().count() > MAX_FILE_MIME_CHARS
+            || attachment.mime.chars().any(char::is_control)
+        {
+            return Err(AppError::configuration("Invalid attachment MIME type."));
+        }
+        if attachment.size == 0 || attachment.size > MAX_ATTACHMENT_BYTES {
+            return Err(AppError::configuration(
+                "An attachment exceeds the 10 MiB per-file limit.",
+            ));
+        }
+        total = total.saturating_add(attachment.size);
+        if total > MAX_ATTACHMENT_TOTAL_BYTES {
+            return Err(AppError::configuration(
+                "Attachments exceed the 25 MiB total limit.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn serialize_prompt_with_attachments(
+    session_id: &str,
+    text: &str,
+    attachments: &[Attachment],
+) -> Result<String, AppError> {
     if !is_valid_session_id(session_id) {
         return Err(AppError::configuration(
             "Invalid session id: use 1-128 letters, digits, dots, underscores, or hyphens without two consecutive dots.",
         ));
     }
+    validate_attachments(attachments)?;
+    if text.is_empty() && attachments.is_empty() {
+        return Err(AppError::configuration("The prompt is empty."));
+    }
     let frame = PromptFrame {
         kind: "prompt",
         session_id,
         text,
+        attachments: (!attachments.is_empty()).then(|| {
+            attachments
+                .iter()
+                .map(|attachment| AttachmentMeta {
+                    id: &attachment.id,
+                    name: &attachment.name,
+                    mime: &attachment.mime,
+                    size: attachment.size,
+                })
+                .collect()
+        }),
     };
     let line = serde_json::to_string(&frame)
         .map_err(|_| AppError::configuration("The prompt could not be encoded."))?;
@@ -438,6 +1006,89 @@ pub fn serialize_prompt(session_id: &str, text: &str) -> Result<String, AppError
         )));
     }
     Ok(format!("{line}\n"))
+}
+
+pub fn serialize_attachment(id: &str, data: &[u8]) -> Result<String, AppError> {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let line = serde_json::json!({
+        "type": "attachment",
+        "id": id,
+        "data": encoded,
+    })
+    .to_string();
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(AppError::configuration(
+            "The attachment chunk is too large.",
+        ));
+    }
+    Ok(format!("{line}\n"))
+}
+
+pub fn serialize_ui_response(
+    request_id: &str,
+    tool_call_id: &str,
+    response_type: &str,
+    payload: &Value,
+) -> Result<String, AppError> {
+    if request_id.is_empty() || tool_call_id.is_empty() {
+        return Err(AppError::configuration("The UI response ids are missing."));
+    }
+    if !UI_RESPONSE_TYPES.contains(&response_type) {
+        return Err(AppError::configuration("The UI response type is invalid."));
+    }
+    if !payload.is_object() {
+        return Err(AppError::configuration(
+            "The UI response payload must be an object.",
+        ));
+    }
+    let line = serde_json::json!({
+        "type": "ui_response",
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "response_type": response_type,
+        "payload": payload,
+    })
+    .to_string();
+    if line.len() > MAX_UI_FRAME_BYTES {
+        return Err(AppError::configuration(
+            "The UI response exceeds the 256 KiB limit.",
+        ));
+    }
+    Ok(format!("{line}\n"))
+}
+
+fn serialize_session_request(kind: &'static str, session_id: &str) -> Result<String, AppError> {
+    if !is_valid_session_id(session_id) {
+        return Err(AppError::configuration("Invalid session id."));
+    }
+    Ok(format!(
+        "{}\n",
+        serde_json::json!({"type": kind, "session_id": session_id})
+    ))
+}
+
+pub fn serialize_commands_request(session_id: &str) -> Result<String, AppError> {
+    serialize_session_request("commands", session_id)
+}
+
+pub fn serialize_delete_request(session_id: &str) -> Result<String, AppError> {
+    serialize_session_request("delete_session", session_id)
+}
+
+pub fn serialize_file_get(file_id: &str, offset: u64) -> Result<String, AppError> {
+    if file_id.is_empty()
+        || file_id.len() > 64
+        || !file_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(AppError::configuration("Invalid file id."));
+    }
+    Ok(format!(
+        "{}\n",
+        serde_json::json!({"type": "file_get", "file_id": file_id, "offset": offset})
+    ))
 }
 
 pub fn is_valid_session_id(session_id: &str) -> bool {
@@ -465,6 +1116,16 @@ pub fn map_server_error(value: &str) -> String {
         "response_too_large" => "The response exceeded the server's size limit.",
         "timeout" => "The server timed out while generating the response.",
         "internal_error" => "The server reported an internal error.",
+        "command_catalog_unavailable" => "The server cannot provide slash commands right now.",
+        "invalid_attachment" => "The server rejected an attachment.",
+        "attachment_too_large" => "The attachments exceed the server's size limit.",
+        "attachment_rejected" => {
+            "The server could not accept the attachments; the prompt was not sent."
+        }
+        "file_unavailable" => "The file is no longer available for download.",
+        "session_delete_unavailable" => {
+            "The server does not support deleting the agent session; it was deleted locally only."
+        }
         _ => "The server returned an unknown error.",
     };
     message.to_owned()
@@ -525,7 +1186,20 @@ mod tests {
         );
         assert_eq!(
             parse_server_frame(r#"{"type":"done","metadata":{}}"#).expect("done"),
-            ServerFrame::Done
+            ServerFrame::Done { metadata: None }
+        );
+        let metadata = serde_json::json!({
+            "schema": 1,
+            "generated_at": "2026-12-08T10:00:00.000Z",
+            "latency_ms": 5,
+            "model": "gpt-5.1"
+        });
+        assert_eq!(
+            parse_server_frame(&format!(r#"{{"type":"done","metadata":{metadata}}}"#))
+                .expect("done"),
+            ServerFrame::Done {
+                metadata: Some(metadata)
+            }
         );
         assert_eq!(
             parse_server_frame(r#"{"type":"error","message":"timeout"}"#).expect("error"),
@@ -538,13 +1212,22 @@ mod tests {
     #[test]
     fn rejects_unknown_frame_types_and_bad_fields() {
         for line in [
-            r#"{"type":"tool","name":"x"}"#,
             r#"{"type":"start"}"#,
             r#"{"type":"delta"}"#,
             r#"{"type":"error"}"#,
             r#"[]"#,
         ] {
             assert!(parse_server_frame(line).is_err(), "{line} must be rejected");
+        }
+        for line in [
+            r#"{"type":"tool","name":"x"}"#,
+            r#"{"type":"future-frame","value":1}"#,
+        ] {
+            assert_eq!(
+                parse_server_frame(line).expect("unknown frame"),
+                ServerFrame::Unknown,
+                "{line} must be ignored"
+            );
         }
     }
 
@@ -571,18 +1254,175 @@ mod tests {
         assert_eq!(value["pubkey"], "ab");
         assert_eq!(value["nonce"], NONCE);
         assert_eq!(value["sig"], "cd");
-        assert_eq!(value["features"], serde_json::json!([]));
+        assert_eq!(value["features"], serde_json::json!(CLIENT_FEATURES));
     }
 
     #[test]
     fn enforces_the_prompt_frame_cap() {
         let session = "default";
-        let empty = serialize_prompt(session, "").expect("empty prompt");
-        let fixed_line = empty.len() - 1;
+        let one = serialize_prompt(session, "x").expect("one-character prompt");
+        let fixed_line = one.len() - 2;
         let max_text = MAX_FRAME_BYTES - fixed_line;
         assert!(serialize_prompt(session, &"x".repeat(max_text)).is_ok());
         let error = serialize_prompt(session, &"x".repeat(max_text + 1)).expect_err("too large");
         assert!(error.message.contains("prompt is too large"));
+    }
+
+    #[test]
+    fn parses_tool_frames_and_normalizes_optional_fields() {
+        let frame = parse_server_frame(
+            r#"{"type":"tool","id":5,"name":"read_file","arguments":{"path":"/tmp/x"},"truncated":"yes"}"#,
+        )
+        .expect("tool");
+        match frame {
+            ServerFrame::Tool(call) => {
+                assert_eq!(call.name, "read_file");
+                assert_eq!(call.arguments["path"], "/tmp/x");
+                assert_eq!(call.id, None);
+                assert!(!call.truncated);
+                assert_eq!(call.mode, None);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        let ui = parse_server_frame(
+            r#"{"type":"tool","id":"c1","name":"present","arguments":{"components":[]},"mode":"present","title":"Hi","display":"standalone","request_id":"r1"}"#,
+        )
+        .expect("ui tool");
+        assert!(matches!(ui, ServerFrame::Tool(call) if call.mode.as_deref() == Some("present")));
+    }
+
+    #[test]
+    fn ui_frames_may_exceed_64_kib_but_not_256_kib() {
+        let payload = "x".repeat(100 * 1024);
+        let line = format!(
+            r#"{{"type":"tool_wait","request_id":"r1","tool_call_id":"c1","mode":"prompt_user","pad":"{payload}"}}"#
+        );
+        assert!(matches!(
+            parse_server_frame(&line).expect("ui frame"),
+            ServerFrame::ToolWait(_)
+        ));
+        let oversized = "x".repeat(MAX_UI_FRAME_BYTES);
+        let line = format!(
+            r#"{{"type":"tool_wait","request_id":"r1","tool_call_id":"c1","mode":"prompt_user","pad":"{oversized}"}}"#
+        );
+        assert!(parse_server_frame(&line).is_err());
+    }
+
+    #[test]
+    fn parses_file_offers_and_rejects_unsafe_ones() {
+        let digest = "ab".repeat(32);
+        let line = format!(
+            r#"{{"type":"file_ref","id":"file-1","name":"report.txt","mime":"text/plain","size":11,"sha256":"{digest}"}}"#
+        );
+        assert!(matches!(
+            parse_server_frame(&line).expect("offer"),
+            ServerFrame::FileRef(FileRef { size: 11, .. })
+        ));
+        for bad in [
+            r#"{"type":"file_ref","id":"../x","name":"a","mime":"text/plain","size":1}"#,
+            r#"{"type":"file_ref","id":"file-1","name":"../a","mime":"text/plain","size":1}"#,
+            r#"{"type":"file_ref","id":"file-1","name":"a","mime":"","size":1}"#,
+            r#"{"type":"file_ref","id":"file-1","name":"a","mime":"text/plain","size":0}"#,
+        ] {
+            assert_eq!(
+                parse_server_frame(bad).expect("ignored offer"),
+                ServerFrame::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn capabilities_are_intersected_from_features() {
+        let hello = ServerHello {
+            protocol: 1,
+            features: vec![
+                "attachments".to_owned(),
+                "ui-control".to_owned(),
+                "future".to_owned(),
+            ],
+        };
+        let caps = hello.capabilities();
+        assert!(caps.attachments);
+        assert!(caps.ui_control);
+        assert!(!caps.file_transfer);
+        assert_eq!(caps.line_cap(), MAX_UI_FRAME_BYTES);
+        assert_eq!(Capabilities::from_features(&[]).line_cap(), MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn serializes_new_client_frames() {
+        let response =
+            serialize_ui_response("r1", "c1", "answer", &serde_json::json!({"value": "yes"}))
+                .expect("ui response");
+        assert!(response.contains(r#""type":"ui_response""#));
+        assert!(serialize_ui_response("r1", "c1", "execute", &serde_json::json!({})).is_err());
+        assert!(serialize_commands_request("default").is_ok());
+        assert!(serialize_delete_request("default").is_ok());
+        assert!(serialize_file_get("file-1", 1000).is_ok());
+        assert!(serialize_file_get("../x", 0).is_err());
+        assert!(serialize_attachment("a1", b"abc")
+            .expect("chunk")
+            .contains("YWJj"));
+    }
+
+    #[test]
+    fn attachment_limits_match_the_server() {
+        let one = Attachment {
+            id: "a1".to_owned(),
+            name: "a.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            size: 3,
+        };
+        assert!(validate_attachments(std::slice::from_ref(&one)).is_ok());
+        assert!(validate_attachments(&vec![one.clone(); MAX_ATTACHMENTS + 1]).is_err());
+        let too_big = Attachment {
+            size: MAX_ATTACHMENT_BYTES + 1,
+            ..one.clone()
+        };
+        assert!(validate_attachments(&[too_big]).is_err());
+        let mut total = Vec::new();
+        for index in 0..3 {
+            total.push(Attachment {
+                id: format!("a{index}"),
+                size: MAX_ATTACHMENT_BYTES,
+                ..one.clone()
+            });
+        }
+        assert!(validate_attachments(&total).is_err());
+        assert!(serialize_prompt_with_attachments("default", "", &[one]).is_ok());
+    }
+
+    #[test]
+    fn parses_and_bounds_the_command_catalog() {
+        let long_name = "x".repeat(65);
+        let catalog = parse_command_catalog(&format!(
+            r#"{{"type":"commands","commands":[
+                {{"name":"model","description":"Switch model","category":"Core","argument_mode":"text","args_hint":"<model>","aliases":["models"]}},
+                {{"name":""}},
+                {{"name":"{long_name}"}}
+            ]}}"#
+        ))
+        .expect("catalog");
+        assert_eq!(catalog.commands.len(), 1);
+        assert_eq!(catalog.commands[0].aliases, vec!["models"]);
+        assert!(parse_command_catalog(
+            r#"{"type":"error","message":"command_catalog_unavailable"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_session_deletion_responses() {
+        assert!(parse_delete_response(
+            r#"{"type":"delete_session","session_id":"default","deleted":true}"#
+        )
+        .expect("deleted"));
+        assert!(!parse_delete_response(
+            r#"{"type":"delete_session","session_id":"default","deleted":false}"#
+        )
+        .expect("absent"));
+        assert!(parse_delete_response(r#"{"type":"error","message":"session_busy"}"#).is_err());
+        assert!(parse_delete_response(r#"{"type":"delete_session"}"#).is_err());
     }
 
     #[test]

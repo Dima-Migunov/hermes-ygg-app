@@ -1,4 +1,6 @@
 import { useSyncExternalStore } from 'react'
+import githubDark from 'highlight.js/styles/github-dark.css?url'
+import githubLight from 'highlight.js/styles/github.css?url'
 
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type ThemePalette = 'light' | 'dark'
@@ -10,7 +12,9 @@ export const THEME_LABELS: Record<ThemePreference, string> = {
 }
 
 const STORAGE_KEY = 'hermes.theme'
+const HIGHLIGHT_LINK_ID = 'highlight-theme'
 const PREFERENCES: readonly string[] = ['system', 'light', 'dark']
+
 const listeners = new Set<() => void>()
 
 function storage(): Storage | null {
@@ -21,11 +25,19 @@ function storage(): Storage | null {
   }
 }
 
+function readPreference(): ThemePreference {
+  try {
+    return normalizePreference(storage()?.getItem(STORAGE_KEY) ?? null)
+  } catch {
+    return 'system'
+  }
+}
+
 export function normalizePreference(stored: string | null): ThemePreference {
   return PREFERENCES.includes(stored ?? '') ? (stored as ThemePreference) : 'system'
 }
 
-let preference: ThemePreference = normalizePreference(storage()?.getItem(STORAGE_KEY) ?? null)
+let preference = readPreference()
 
 function systemPalette(): ThemePalette {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'dark'
@@ -39,36 +51,73 @@ function effectivePalette(): ThemePalette {
 function apply(): void {
   if (typeof document === 'undefined') return
   document.documentElement.dataset.theme = preference
-  document.documentElement.dataset.palette = effectivePalette()
+
+  let link = document.getElementById(HIGHLIGHT_LINK_ID) as HTMLLinkElement | null
+  if (!link) {
+    link = document.createElement('link')
+    link.id = HIGHLIGHT_LINK_ID
+    link.rel = 'stylesheet'
+    document.head.append(link)
+  }
+  const palette = effectivePalette()
+  link.dataset.palette = palette
+  link.href = palette === 'light' ? githubLight : githubDark
+}
+
+function notify(): void {
+  for (const listener of listeners) listener()
 }
 
 export function setPreference(next: ThemePreference): void {
-  preference = normalizePreference(next)
+  if (next === preference) return
+  preference = next
   try {
-    storage()?.setItem(STORAGE_KEY, preference)
+    storage()?.setItem(STORAGE_KEY, next)
   } catch {
-    // A full or disabled storage must not break theme changes.
+    // Storage can be unavailable; the session still uses the in-memory value.
   }
   apply()
-  for (const listener of listeners) listener()
+  notify()
+}
+
+export function cyclePreference(): void {
+  const next: Record<ThemePreference, ThemePreference> = {
+    system: 'light',
+    light: 'dark',
+    dark: 'system',
+  }
+  setPreference(next[preference])
 }
 
 export function subscribeTheme(listener: () => void): () => void {
   listeners.add(listener)
-  return () => listeners.delete(listener)
+  return () => {
+    listeners.delete(listener)
+  }
 }
 
-export function useTheme(): ThemePreference {
-  return useSyncExternalStore(subscribeTheme, () => preference, () => 'system')
+function getPreference(): ThemePreference {
+  return preference
 }
 
-if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-    if (preference === 'system') {
-      apply()
-      for (const listener of listeners) listener()
-    }
-  })
+function getServerPreference(): ThemePreference {
+  return 'system'
+}
+
+export function useTheme(): {
+  preference: ThemePreference
+  setPreference: typeof setPreference
+} {
+  const current = useSyncExternalStore(subscribeTheme, getPreference, getServerPreference)
+  return { preference: current, setPreference }
 }
 
 apply()
+
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    if (preference !== 'system') return
+    apply()
+    notify()
+  })
+}

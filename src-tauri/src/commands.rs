@@ -57,6 +57,44 @@ pub struct PromptPayload {
     text: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiResponsePayload {
+    request_id: String,
+    tool_call_id: String,
+    response_type: String,
+    payload: Value,
+}
+
+pub fn parse_ui_response(
+    payload: UiResponsePayload,
+) -> Result<(String, String, String, Value), AppError> {
+    require_length(&payload.request_id, "requestId", 128)?;
+    require_length(&payload.tool_call_id, "toolCallId", 256)?;
+    if payload.request_id.is_empty() || payload.tool_call_id.is_empty() {
+        return Err(AppError::configuration(
+            "Invalid request: the UI response ids are missing.",
+        ));
+    }
+    if !crate::protocol::UI_RESPONSE_TYPES.contains(&payload.response_type.as_str()) {
+        return Err(AppError::configuration(
+            "Invalid request: the UI response type is invalid.",
+        ));
+    }
+    crate::protocol::serialize_ui_response(
+        &payload.request_id,
+        &payload.tool_call_id,
+        &payload.response_type,
+        &payload.payload,
+    )?;
+    Ok((
+        payload.request_id,
+        payload.tool_call_id,
+        payload.response_type,
+        payload.payload,
+    ))
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptSubmissionResult {
@@ -303,6 +341,116 @@ pub async fn prompt_send(
 }
 
 #[tauri::command]
+pub async fn ui_respond(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: UiResponsePayload,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    let (request_id, tool_call_id, response_type, body) = parse_ui_response(payload)?;
+    state
+        .coordinator
+        .respond_ui(&request_id, &tool_call_id, &response_type, body)
+}
+
+#[tauri::command]
+pub async fn prompt_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.coordinator.cancel())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenamePayload {
+    session_id: String,
+    title: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeleteReport {
+    pub deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_deleted: Option<bool>,
+    pub active_session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+fn parse_rename(payload: RenamePayload) -> Result<(String, String), AppError> {
+    if !is_valid_session_id(&payload.session_id) {
+        return Err(AppError::configuration(
+            "Invalid request: the session id is invalid.",
+        ));
+    }
+    let title = payload.title.trim();
+    if title.is_empty() || title.chars().count() > crate::sessions::TITLE_LIMIT {
+        return Err(AppError::configuration(
+            "Invalid request: the title must be 1-60 characters.",
+        ));
+    }
+    Ok((payload.session_id, title.to_owned()))
+}
+
+#[tauri::command]
+pub async fn sessions_rename(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: RenamePayload,
+) -> Result<SessionSummary, AppError> {
+    ensure_main_window(&window)?;
+    let (session_id, title) = parse_rename(payload)?;
+    let summary = state.sessions.rename(&session_id, &title)?;
+    state.events.history_changed();
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn sessions_delete(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: Value,
+) -> Result<SessionDeleteReport, AppError> {
+    ensure_main_window(&window)?;
+    let session_id = parse_session_id(session_id)?;
+    let mut agent_deleted = None;
+    let mut warning = None;
+    if let Some(local_port) = state.sidecar.local_port().await {
+        match crate::client::delete_session(local_port, &state.identity, &session_id).await {
+            Ok(crate::client::SessionDeleteResult::Deleted) => agent_deleted = Some(true),
+            Ok(crate::client::SessionDeleteResult::AlreadyAbsent) => agent_deleted = Some(false),
+            Ok(crate::client::SessionDeleteResult::Unsupported) => {
+                warning = Some(
+                    "The server does not support deleting the agent session; it was deleted locally only."
+                        .to_owned(),
+                );
+            }
+            Err(error) if error.code == crate::errors::ErrorCode::Busy => return Err(error),
+            Err(_) => {
+                warning = Some(
+                    "The agent session could not be reached; it was deleted locally only."
+                        .to_owned(),
+                );
+            }
+        }
+    } else {
+        warning =
+            Some("The server is not connected; the chat was deleted locally only.".to_owned());
+    }
+    let active = state.sessions.delete(&session_id)?;
+    state.events.history_changed();
+    Ok(SessionDeleteReport {
+        deleted: true,
+        agent_deleted,
+        active_session_id: active.id,
+        warning,
+    })
+}
+
+#[tauri::command]
 pub async fn models_catalog(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -424,6 +572,58 @@ mod tests {
                     .code,
                 ErrorCode::Configuration
             );
+        }
+    }
+
+    #[test]
+    fn validates_rename_requests() {
+        let valid = serde_json::from_value::<RenamePayload>(json!({
+            "sessionId": "session-1",
+            "title": "Project X"
+        }))
+        .expect("payload");
+        assert_eq!(
+            parse_rename(valid).expect("valid"),
+            ("session-1".to_owned(), "Project X".to_owned())
+        );
+        for value in [
+            json!({"sessionId": "../x", "title": "ok"}),
+            json!({"sessionId": "session-1", "title": "  "}),
+            json!({"sessionId": "session-1", "title": "x".repeat(61)}),
+        ] {
+            let payload = serde_json::from_value::<RenamePayload>(value).expect("payload");
+            assert_eq!(
+                parse_rename(payload).expect_err("invalid").code,
+                ErrorCode::Configuration
+            );
+        }
+    }
+
+    #[test]
+    fn validates_ui_responses_before_sending() {
+        let valid = serde_json::from_value::<UiResponsePayload>(json!({
+            "requestId": "r1",
+            "toolCallId": "c1",
+            "responseType": "answer",
+            "payload": { "value": "yes" }
+        }))
+        .expect("payload");
+        assert!(parse_ui_response(valid).is_ok());
+        for value in [
+            json!({"requestId": "", "toolCallId": "c1", "responseType": "answer", "payload": {}}),
+            json!({"requestId": "r1", "toolCallId": "", "responseType": "answer", "payload": {}}),
+            json!({"requestId": "r1", "toolCallId": "c1", "responseType": "execute", "payload": {}}),
+            json!({"requestId": "r1", "toolCallId": "c1", "responseType": "answer", "payload": "no"}),
+            json!({"requestId": "r1", "toolCallId": "c1", "responseType": "answer", "payload": { "value": "x".repeat(300_000) }}),
+            json!({"requestId": "r1", "toolCallId": "c1", "responseType": "answer", "payload": {}, "extra": 1}),
+        ] {
+            let payload = serde_json::from_value::<UiResponsePayload>(value);
+            if let Ok(payload) = payload {
+                assert_eq!(
+                    parse_ui_response(payload).expect_err("invalid").code,
+                    ErrorCode::Configuration
+                );
+            }
         }
     }
 

@@ -2,19 +2,39 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 use crate::errors::{early_close_message, map_io_error, AppError, ErrorCode};
 use crate::identity::Identity;
 use crate::line_decoder::LineDecoder;
 use crate::protocol::{
-    is_valid_session_id, map_server_error, parse_challenge, parse_model_catalog,
-    parse_server_frame, parse_server_hello, serialize_hello, serialize_models_request,
-    serialize_prompt, ModelCatalog, ServerFrame,
+    is_valid_session_id, map_server_error, parse_challenge, parse_command_catalog,
+    parse_delete_response, parse_model_catalog, parse_server_frame, parse_server_hello,
+    serialize_commands_request, serialize_delete_request, serialize_hello,
+    serialize_models_request, serialize_ui_response, CommandCatalog, ModelCatalog, ServerFrame,
+    ServerHello,
 };
+
+#[derive(Debug, Clone)]
+pub struct UiResponse {
+    pub request_id: String,
+    pub tool_call_id: String,
+    pub response_type: String,
+    pub payload: serde_json::Value,
+}
+
+pub type UiResponseSender = mpsc::UnboundedSender<UiResponse>;
+pub type UiResponseReceiver = mpsc::UnboundedReceiver<UiResponse>;
+
+pub fn ui_response_channel() -> (UiResponseSender, UiResponseReceiver) {
+    mpsc::unbounded_channel()
+}
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(660);
+pub const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExchangeTimeouts {
@@ -57,12 +77,83 @@ pub async fn run_exchange_with(
     session_id: &str,
     text: &str,
     timeouts: ExchangeTimeouts,
+    on_frame: impl FnMut(ServerFrame),
+) -> Result<(), AppError> {
+    run_exchange_with_control(
+        local_port, identity, session_id, text, timeouts, on_frame, None,
+    )
+    .await
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub data: Vec<u8>,
+}
+
+impl PendingAttachment {
+    fn metadata(&self) -> crate::protocol::Attachment {
+        crate::protocol::Attachment {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            mime: self.mime.clone(),
+            size: self.size,
+        }
+    }
+}
+
+pub async fn run_exchange_with_control(
+    local_port: u16,
+    identity: &Identity,
+    session_id: &str,
+    text: &str,
+    timeouts: ExchangeTimeouts,
+    on_frame: impl FnMut(ServerFrame),
+    control: Option<UiResponseReceiver>,
+) -> Result<(), AppError> {
+    run_exchange_full(
+        local_port,
+        identity,
+        session_id,
+        text,
+        timeouts,
+        &[],
+        on_frame,
+        control,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_exchange_full(
+    local_port: u16,
+    identity: &Identity,
+    session_id: &str,
+    text: &str,
+    timeouts: ExchangeTimeouts,
+    attachments: &[PendingAttachment],
     mut on_frame: impl FnMut(ServerFrame),
+    control: Option<UiResponseReceiver>,
 ) -> Result<(), AppError> {
     if !is_valid_session_id(session_id) {
         return Err(AppError::configuration("Invalid session id."));
     }
-    let prompt = serialize_prompt(session_id, text)?;
+    let metadata: Vec<crate::protocol::Attachment> = attachments
+        .iter()
+        .map(PendingAttachment::metadata)
+        .collect();
+    if attachments
+        .iter()
+        .any(|attachment| attachment.data.len() as u64 != attachment.size)
+    {
+        return Err(AppError::configuration(
+            "An attachment's declared size does not match its bytes.",
+        ));
+    }
+    let prompt = crate::protocol::serialize_prompt_with_attachments(session_id, text, &metadata)?;
 
     let stream = timeout_io(
         timeouts.handshake,
@@ -90,9 +181,41 @@ pub async fn run_exchange_with(
             "The server did not answer the hello in time.",
         )
         .await?;
-    parse_server_hello(&hello_line)?;
+    let server_hello = parse_server_hello(&hello_line)?;
+    frames.set_line_limit(server_hello.capabilities().line_cap());
 
     write_line(&mut writer, &prompt, timeouts.handshake).await?;
+
+    for attachment in attachments {
+        for chunk in attachment
+            .data
+            .chunks(crate::protocol::ATTACHMENT_CHUNK_BYTES)
+        {
+            let line = crate::protocol::serialize_attachment(&attachment.id, chunk)?;
+            write_line(&mut writer, &line, timeouts.handshake).await?;
+        }
+    }
+
+    let _control = control.map(|mut responses| {
+        ControlTask(tokio::spawn(async move {
+            while let Some(response) = responses.recv().await {
+                let Ok(line) = serialize_ui_response(
+                    &response.request_id,
+                    &response.tool_call_id,
+                    &response.response_type,
+                    &response.payload,
+                ) else {
+                    continue;
+                };
+                if write_line(&mut writer, &line, HANDSHAKE_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }))
+    });
 
     let deadline = tokio::time::Instant::now() + timeouts.turn;
     let mut started = false;
@@ -131,13 +254,13 @@ pub async fn run_exchange_with(
                 }
                 on_frame(ServerFrame::Delta { content });
             }
-            ServerFrame::Done => {
+            ServerFrame::Done { metadata } => {
                 if !started {
                     return Err(AppError::protocol(
                         "The server sent a done frame before the start frame.",
                     ));
                 }
-                on_frame(ServerFrame::Done);
+                on_frame(ServerFrame::Done { metadata });
                 return Ok(());
             }
             ServerFrame::Error { message } => {
@@ -146,6 +269,27 @@ pub async fn run_exchange_with(
                 });
                 return Ok(());
             }
+            ServerFrame::Tool(call) => {
+                if started {
+                    on_frame(ServerFrame::Tool(call));
+                }
+            }
+            ServerFrame::ToolWait(control) => {
+                if started {
+                    on_frame(ServerFrame::ToolWait(control));
+                }
+            }
+            ServerFrame::ToolResult(control) => {
+                if started {
+                    on_frame(ServerFrame::ToolResult(control));
+                }
+            }
+            ServerFrame::FileRef(offer) => {
+                if started {
+                    on_frame(ServerFrame::FileRef(offer));
+                }
+            }
+            ServerFrame::Unknown => {}
         }
     }
 }
@@ -207,6 +351,7 @@ pub async fn fetch_models_with(
             "The server does not support model selection.",
         ));
     }
+    frames.set_line_limit(server_hello.capabilities().line_cap());
 
     write_line(&mut writer, &request, timeouts.handshake).await?;
     let catalog_line = frames
@@ -216,6 +361,239 @@ pub async fn fetch_models_with(
         )
         .await?;
     parse_model_catalog(&catalog_line)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionDeleteResult {
+    Deleted,
+    AlreadyAbsent,
+    Unsupported,
+}
+
+async fn connect_and_hello(
+    local_port: u16,
+    identity: &Identity,
+    timeouts: ExchangeTimeouts,
+) -> Result<(FrameReader<OwnedReadHalf>, OwnedWriteHalf, ServerHello), AppError> {
+    let stream = timeout_io(
+        timeouts.handshake,
+        TcpStream::connect(("127.0.0.1", local_port)),
+        "The Yggdrasil local connection timed out.",
+    )
+    .await?;
+    let (reader, mut writer) = stream.into_split();
+    let mut frames = FrameReader::new(reader);
+    let challenge_line = frames
+        .next(
+            timeouts.handshake,
+            "The server did not send a challenge in time.",
+        )
+        .await?;
+    let challenge = parse_challenge(&challenge_line)?;
+    let signature = identity.sign_hello(&challenge.nonce);
+    let hello = serialize_hello(identity.public_key(), &challenge.nonce, &signature);
+    write_line(&mut writer, &hello, timeouts.handshake).await?;
+    let hello_line = frames
+        .next(
+            timeouts.handshake,
+            "The server did not answer the hello in time.",
+        )
+        .await?;
+    let server_hello = parse_server_hello(&hello_line)?;
+    frames.set_line_limit(server_hello.capabilities().line_cap());
+    Ok((frames, writer, server_hello))
+}
+
+pub async fn fetch_commands(
+    local_port: u16,
+    identity: &Identity,
+    session_id: &str,
+) -> Result<CommandCatalog, AppError> {
+    fetch_commands_with(
+        local_port,
+        identity,
+        session_id,
+        ExchangeTimeouts::default(),
+    )
+    .await
+}
+
+pub async fn fetch_commands_with(
+    local_port: u16,
+    identity: &Identity,
+    session_id: &str,
+    timeouts: ExchangeTimeouts,
+) -> Result<CommandCatalog, AppError> {
+    let request = serialize_commands_request(session_id)?;
+    let (mut frames, mut writer, hello) = connect_and_hello(local_port, identity, timeouts).await?;
+    if !hello.capabilities().commands {
+        return Err(AppError::protocol(
+            "The server does not provide slash commands.",
+        ));
+    }
+    write_line(&mut writer, &request, timeouts.handshake).await?;
+    let line = frames
+        .next(
+            timeouts.handshake,
+            "The server did not return a command catalog in time.",
+        )
+        .await?;
+    parse_command_catalog(&line)
+}
+
+pub async fn delete_session(
+    local_port: u16,
+    identity: &Identity,
+    session_id: &str,
+) -> Result<SessionDeleteResult, AppError> {
+    delete_session_with(
+        local_port,
+        identity,
+        session_id,
+        ExchangeTimeouts::default(),
+    )
+    .await
+}
+
+pub async fn delete_session_with(
+    local_port: u16,
+    identity: &Identity,
+    session_id: &str,
+    timeouts: ExchangeTimeouts,
+) -> Result<SessionDeleteResult, AppError> {
+    let request = serialize_delete_request(session_id)?;
+    let (mut frames, mut writer, hello) = connect_and_hello(local_port, identity, timeouts).await?;
+    if !hello.capabilities().session_delete {
+        return Ok(SessionDeleteResult::Unsupported);
+    }
+    write_line(&mut writer, &request, timeouts.handshake).await?;
+    let line = frames
+        .next(
+            timeouts.handshake,
+            "The server did not answer the deletion request in time.",
+        )
+        .await?;
+    match parse_delete_response(&line)? {
+        true => Ok(SessionDeleteResult::Deleted),
+        false => Ok(SessionDeleteResult::AlreadyAbsent),
+    }
+}
+
+/// Downloads one offered file on a dedicated connection, appending at `offset`.
+/// Returns the total bytes now on disk. A partial file is kept for a resume;
+/// data that exceeds the offer removes it.
+pub async fn download_file(
+    local_port: u16,
+    identity: &Identity,
+    offer: &crate::protocol::FileRef,
+    destination: &std::path::Path,
+    offset: Option<u64>,
+) -> Result<u64, AppError> {
+    use sha2::Digest;
+    use std::io::Write;
+
+    if offer.size == 0 || offer.size > crate::protocol::MAX_FILE_OFFER_BYTES {
+        return Err(AppError::configuration("Invalid file offer."));
+    }
+    let existing = std::fs::metadata(destination)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let start = offset.unwrap_or(existing);
+    if start > offer.size {
+        return Err(AppError::configuration(
+            "The resume offset is past the file size.",
+        ));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(destination)
+        .map_err(|error| map_io_error(&error))?;
+    if start != existing {
+        return Err(AppError::configuration(
+            "The partial file length does not match the resume offset.",
+        ));
+    }
+
+    let timeouts = ExchangeTimeouts::default();
+    let (mut frames, mut writer, hello) = connect_and_hello(local_port, identity, timeouts).await?;
+    if !hello.capabilities().file_transfer {
+        return Err(AppError::protocol(
+            "The server does not support file downloads.",
+        ));
+    }
+    let request = crate::protocol::serialize_file_get(&offer.id, start)?;
+    write_line(&mut writer, &request, timeouts.handshake).await?;
+
+    let mut position = start;
+    loop {
+        let line = frames
+            .next(DOWNLOAD_IDLE_TIMEOUT, "The file transfer stalled.")
+            .await?;
+        if let Some(message) = line_response_error(&line)? {
+            return Err(AppError::new(
+                crate::errors::ErrorCode::Server,
+                map_server_error(&message),
+            ));
+        }
+        let chunk = crate::protocol::parse_file_data(&line)?;
+        if chunk.file_id != offer.id {
+            return Err(AppError::protocol(
+                "The server sent a chunk for a different file.",
+            ));
+        }
+        if chunk.offset != position {
+            return Err(AppError::protocol(
+                "The server sent a file chunk out of order.",
+            ));
+        }
+        let next = position
+            .checked_add(chunk.data.len() as u64)
+            .ok_or_else(|| AppError::protocol("The file size overflowed."))?;
+        if next > offer.size {
+            drop(file);
+            let _ = std::fs::remove_file(destination);
+            return Err(AppError::protocol(
+                "The server sent more data than the file offer declared.",
+            ));
+        }
+        file.write_all(&chunk.data)
+            .map_err(|error| map_io_error(&error))?;
+        position = next;
+        if chunk.eof {
+            break;
+        }
+    }
+    file.flush().map_err(|error| map_io_error(&error))?;
+    drop(file);
+    if position != offer.size {
+        return Err(AppError::protocol(
+            "The download ended before the declared file size.",
+        ));
+    }
+    if let Some(expected) = &offer.sha256 {
+        let bytes = std::fs::read(destination).map_err(|error| map_io_error(&error))?;
+        let digest = sha2::Sha256::digest(&bytes);
+        if format!("{digest:x}") != *expected {
+            let _ = std::fs::remove_file(destination);
+            return Err(AppError::protocol(
+                "The downloaded file failed its SHA-256 check.",
+            ));
+        }
+    }
+    Ok(position)
+}
+
+fn line_response_error(line: &str) -> Result<Option<String>, AppError> {
+    let value: serde_json::Value = serde_json::from_str(line)
+        .map_err(|_| AppError::protocol("The server sent a frame that is not valid JSON."))?;
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("error") {
+        return Ok(value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned));
+    }
+    Ok(None)
 }
 
 async fn write_line(
@@ -243,6 +621,14 @@ async fn timeout_io<T>(
     }
 }
 
+struct ControlTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ControlTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct FrameReader<R> {
     reader: R,
     decoder: LineDecoder,
@@ -258,6 +644,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             queue: VecDeque::new(),
             ended: false,
         }
+    }
+
+    fn set_line_limit(&mut self, max_line_bytes: usize) {
+        self.decoder.set_max_line_bytes(max_line_bytes);
     }
 
     async fn next(&mut self, timeout: Duration, message: &str) -> Result<String, AppError> {

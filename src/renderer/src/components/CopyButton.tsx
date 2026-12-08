@@ -1,34 +1,36 @@
-import { useState } from 'react'
-import { Check, Copy } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Button } from '@/components/ui/button'
 
-export function CopyButton({
-  value,
-  label,
-  onCopied,
-}: {
-  value: string
-  label: string
-  onCopied?: (value: string) => void
-}): React.JSX.Element {
+interface CopyButtonProps {
+  text: string
+  label?: string
+  onCopy: (text: string) => Promise<void>
+}
+
+export function CopyButton({ text, label = 'Copy', onCopy }: CopyButtonProps) {
   const [copied, setCopied] = useState(false)
+  const timerRef = useRef<number | null>(null)
 
-  async function copy(): Promise<void> {
-    await navigator.clipboard.writeText(value)
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+    }
+  }, [])
+
+  const handleClick = async (): Promise<void> => {
+    try {
+      await onCopy(text)
+    } catch {
+      return
+    }
     setCopied(true)
-    onCopied?.(value)
-    window.setTimeout(() => setCopied(false), 1_500)
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+    timerRef.current = window.setTimeout(() => setCopied(false), 2000)
   }
 
   return (
-    <button
-      type="button"
-      className="copy-button"
-      onClick={() => void copy()}
-      aria-label={`Copy ${label}`}
-      title={`Copy ${label}`}
-    >
-      {copied ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
-      <span>{copied ? 'Copied' : 'Copy'}</span>
-    </button>
+    <Button type="button" className="copy-button" onClick={() => void handleClick()}>
+      {copied ? 'Copied' : label}
+    </Button>
   )
 }

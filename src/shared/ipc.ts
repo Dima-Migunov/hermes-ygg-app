@@ -1,10 +1,14 @@
 import type {
+  AppNotice,
+  AttachmentPayload,
   ClientConfig,
   ConnectionStatus,
-  Identity,
+  DownloadState,
   ModelCatalog,
   PromptEvent,
-  PromptSubmissionResult,
+  SessionDeletionResult,
+  SlashCommand,
+  UpdaterState,
   SessionSnapshot,
   SessionSummary,
 } from './protocol'
@@ -12,10 +16,26 @@ import type {
 export interface PromptSubmission {
   sessionId: string
   text: string
+  attachments?: AttachmentPayload[]
+}
+
+export interface PromptSubmissionResult {
+  requestId: string
+}
+
+export interface PromptCancelTarget {
+  sessionId: string
+}
+
+export interface PromptResponse {
+  requestId: string
+  toolCallId: string
+  responseType: 'answer' | 'spec_validation'
+  payload: Record<string, unknown>
 }
 
 export interface IpcApi {
-  getIdentity(): Promise<Identity>
+  getIdentity(): Promise<{ nodeId: string }>
   getConfig(): Promise<ClientConfig>
   saveConfig(config: ClientConfig): Promise<ClientConfig>
   getConnectionStatus(): Promise<ConnectionStatus>
@@ -24,11 +44,39 @@ export interface IpcApi {
   listSessions(): Promise<SessionSummary[]>
   createSession(): Promise<SessionSummary>
   activateSession(id: string): Promise<SessionSnapshot>
+  renameSession(id: string, title: string): Promise<SessionSummary>
+  deleteSession(id: string): Promise<SessionDeletionResult>
   getSession(id: string): Promise<SessionSnapshot>
+  getActiveSession(): Promise<SessionSnapshot>
+  promptHistory(): Promise<string[]>
+  getNotices(): Promise<AppNotice[]>
   sendPrompt(input: PromptSubmission): Promise<PromptSubmissionResult>
+  cancelPrompt(target?: PromptCancelTarget): Promise<boolean>
+  respondToPrompt(input: PromptResponse): Promise<boolean>
+  copyText(text: string): Promise<void>
+  attachmentSupported(): Promise<boolean>
+  serverCommands(): Promise<SlashCommand[]>
   modelsCatalog(sessionId: string): Promise<ModelCatalog>
   selectModel(sessionId: string, model: string, provider: string): Promise<string>
+  attachmentRead(sessionId: string, attachmentId: string): Promise<string>
+  listDownloads(): Promise<DownloadState[]>
+  startDownload(fileId: string): Promise<DownloadState>
+  pauseDownload(fileId: string): Promise<DownloadState>
+  resumeDownload(fileId: string): Promise<DownloadState>
+  cancelDownload(fileId: string): Promise<DownloadState>
+  deleteDownload(fileId: string): Promise<DownloadState>
+  openDownload(fileId: string): Promise<void>
+  saveDownloadAs(fileId: string): Promise<boolean>
+  previewDownload(fileId: string): Promise<string>
+  onDownloadState(handler: (state: DownloadState) => void): () => void
+  clipboardReadImage(): Promise<{ mime: string; data: string } | null>
+  checkForUpdate(): Promise<UpdaterState>
+  installUpdate(): Promise<UpdaterState>
+  restartForUpdate(): Promise<void>
+  openReleasePage(): Promise<void>
   onPromptEvent(handler: (event: PromptEvent) => void): () => void
+  onUpdaterState(handler: (state: UpdaterState) => void): () => void
   onConnectionStatus(handler: (status: ConnectionStatus) => void): () => void
   onHistoryChanged(handler: () => void): () => void
+  onNotice(handler: (notice: AppNotice) => void): () => void
 }

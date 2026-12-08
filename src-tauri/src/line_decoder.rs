@@ -21,6 +21,10 @@ impl LineDecoder {
         }
     }
 
+    pub fn set_max_line_bytes(&mut self, max_line_bytes: usize) {
+        self.max_line_bytes = max_line_bytes;
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, AppError> {
         self.pending.extend_from_slice(chunk);
 

@@ -45,7 +45,11 @@ pub fn run() {
             commands::sessions_create,
             commands::sessions_activate,
             commands::sessions_get,
+            commands::sessions_rename,
+            commands::sessions_delete,
             commands::prompt_send,
+            commands::ui_respond,
+            commands::prompt_cancel,
             commands::models_catalog,
             commands::model_select,
         ])
@@ -277,7 +281,7 @@ mod tests {
             .lines()
             .filter(|line| line.trim_start().starts_with("commands::"))
             .count();
-        assert_eq!(registered, 13);
+        assert_eq!(registered, 17);
         for command in [
             "identity_get",
             "config_get",
@@ -289,7 +293,11 @@ mod tests {
             "sessions_create",
             "sessions_activate",
             "sessions_get",
+            "sessions_rename",
+            "sessions_delete",
             "prompt_send",
+            "ui_respond",
+            "prompt_cancel",
             "models_catalog",
             "model_select",
         ] {

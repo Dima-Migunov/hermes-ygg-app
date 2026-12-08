@@ -1,6 +1,10 @@
 use std::time::Duration;
 
-use hermes_ygg_app_lib::client::{fetch_models, run_exchange, run_exchange_with, ExchangeTimeouts};
+use hermes_ygg_app_lib::client::{
+    delete_session, download_file, fetch_commands, fetch_models, run_exchange, run_exchange_full,
+    run_exchange_with, run_exchange_with_control, ui_response_channel, ExchangeTimeouts,
+    PendingAttachment, SessionDeleteResult, UiResponse,
+};
 use hermes_ygg_app_lib::errors::ErrorCode;
 use hermes_ygg_app_lib::identity::Identity;
 use hermes_ygg_app_lib::protocol::{ServerFrame, MAX_FRAME_BYTES};
@@ -40,6 +44,21 @@ async fn handshake(mut stream: TcpStream) -> (TcpStream, String) {
     assert_eq!(value["type"], "hello");
     assert_eq!(value["protocol"], 1);
     assert_eq!(value["nonce"], NONCE);
+    let features = value["features"].as_array().expect("features");
+    for name in [
+        "models",
+        "commands",
+        "attachments",
+        "generative-ui",
+        "ui-control",
+        "session-delete",
+        "file-transfer",
+    ] {
+        assert!(
+            features.iter().any(|item| item.as_str() == Some(name)),
+            "client must advertise {name}"
+        );
+    }
     assert!(hermes_ygg_app_lib::identity::verify_signature(
         value["pubkey"].as_str().expect("pubkey"),
         NONCE,
@@ -90,7 +109,7 @@ async fn streams_start_deltas_and_done() {
             ServerFrame::Delta {
                 content: "lo".to_owned()
             },
-            ServerFrame::Done
+            ServerFrame::Done { metadata: None }
         ]
     );
 }
@@ -256,4 +275,450 @@ async fn refuses_models_when_the_server_does_not_advertise_them() {
         .await
         .expect_err("unsupported");
     assert!(error.message.contains("model selection"));
+}
+
+#[tokio::test]
+async fn accepts_a_large_ui_frame_when_the_server_advertises_ui_control() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        send_challenge(&mut stream).await;
+        let (read, mut write) = stream.split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        write
+            .write_all(
+                b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"ui-control\",\"future-feature\"]}\n",
+            )
+            .await
+            .expect("server hello");
+        let mut prompt = String::new();
+        reader.read_line(&mut prompt).await.expect("prompt");
+        let pad = "x".repeat(100 * 1024);
+        let frame = format!(
+            "{{\"type\":\"tool_wait\",\"request_id\":\"r1\",\"tool_call_id\":\"c1\",\"mode\":\"prompt_user\",\"pad\":\"{pad}\"}}\n"
+        );
+        write
+            .write_all(frame.as_bytes())
+            .await
+            .expect("large frame");
+        write
+            .write_all(b"{\"type\":\"start\",\"session_id\":\"default\"}\n{\"type\":\"done\"}\n")
+            .await
+            .expect("frames");
+    });
+
+    let mut frames = Vec::new();
+    run_exchange(port, &identity(), "default", "hello", |frame| {
+        frames.push(frame)
+    })
+    .await
+    .expect("exchange");
+    assert!(matches!(frames.last(), Some(ServerFrame::Done { .. })));
+}
+
+#[tokio::test]
+async fn rejects_an_oversized_ui_frame_when_ui_control_is_not_negotiated() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (mut stream, _) = handshake(stream).await;
+        let pad = "x".repeat(100 * 1024);
+        let frame = format!(
+            "{{\"type\":\"tool_wait\",\"request_id\":\"r1\",\"tool_call_id\":\"c1\",\"mode\":\"prompt_user\",\"pad\":\"{pad}\"}}\n"
+        );
+        stream.write_all(frame.as_bytes()).await.expect("frame");
+    });
+
+    let timeouts = ExchangeTimeouts {
+        handshake: Duration::from_secs(2),
+        turn: Duration::from_secs(2),
+    };
+    let error = run_exchange_with(port, &identity(), "default", "hi", timeouts, |_| {})
+        .await
+        .expect_err("oversized");
+    assert_eq!(error.code, ErrorCode::Protocol);
+}
+
+#[tokio::test]
+async fn forwards_tool_frames_and_done_metadata_in_order() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (mut stream, _) = handshake(stream).await;
+        stream
+            .write_all(
+                b"{\"type\":\"start\",\"session_id\":\"default\"}\n\
+                  {\"type\":\"tool\",\"id\":\"c1\",\"name\":\"read_file\",\"arguments\":{\"path\":\"/tmp/x\"}}\n\
+                  {\"type\":\"delta\",\"content\":\"Reading\"}\n\
+                  {\"type\":\"done\",\"metadata\":{\"schema\":1,\"generated_at\":\"2026-12-08T10:00:00.000Z\",\"latency_ms\":5}}\n",
+            )
+            .await
+            .expect("frames");
+    });
+
+    let mut frames = Vec::new();
+    run_exchange(port, &identity(), "default", "hello", |frame| {
+        frames.push(frame)
+    })
+    .await
+    .expect("exchange");
+    assert!(matches!(frames[0], ServerFrame::Start { .. }));
+    assert!(matches!(frames[1], ServerFrame::Tool(_)));
+    assert!(matches!(frames[2], ServerFrame::Delta { .. }));
+    assert!(matches!(frames[3], ServerFrame::Done { metadata: Some(_) }));
+}
+
+#[tokio::test]
+async fn sends_a_correlated_ui_response_on_the_prompt_connection() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        send_challenge(&mut stream).await;
+        let (read, mut write) = stream.split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        write
+            .write_all(b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"ui-control\"]}\n")
+            .await
+            .expect("server hello");
+        let mut prompt = String::new();
+        reader.read_line(&mut prompt).await.expect("prompt");
+        write
+            .write_all(
+                b"{\"type\":\"start\",\"session_id\":\"default\"}\n\
+                  {\"type\":\"tool\",\"id\":\"c1\",\"name\":\"prompt_user\",\"arguments\":{},\"mode\":\"prompt_user\",\"request_id\":\"r1\"}\n\
+                  {\"type\":\"tool_wait\",\"request_id\":\"r1\",\"tool_call_id\":\"c1\",\"mode\":\"prompt_user\"}\n",
+            )
+            .await
+            .expect("frames");
+        let mut response = String::new();
+        reader.read_line(&mut response).await.expect("ui response");
+        let value: serde_json::Value = serde_json::from_str(response.trim()).expect("json");
+        assert_eq!(value["type"], "ui_response");
+        assert_eq!(value["request_id"], "r1");
+        assert_eq!(value["tool_call_id"], "c1");
+        assert_eq!(value["response_type"], "answer");
+        assert_eq!(value["payload"]["value"], "yes");
+        write
+            .write_all(
+                b"{\"type\":\"tool_result\",\"request_id\":\"r1\",\"tool_call_id\":\"c1\",\"mode\":\"prompt_user\"}\n\
+                  {\"type\":\"done\"}\n",
+            )
+            .await
+            .expect("frames");
+    });
+
+    let (sender, receiver) = ui_response_channel();
+    let mut frames = Vec::new();
+    run_exchange_with_control(
+        port,
+        &identity(),
+        "default",
+        "hello",
+        ExchangeTimeouts::default(),
+        |frame| {
+            if let ServerFrame::Tool(call) = &frame {
+                if let Some(request_id) = &call.request_id {
+                    sender
+                        .send(UiResponse {
+                            request_id: request_id.clone(),
+                            tool_call_id: call.id.clone().unwrap_or_default(),
+                            response_type: "answer".to_owned(),
+                            payload: serde_json::json!({"value": "yes"}),
+                        })
+                        .expect("send response");
+                }
+            }
+            frames.push(frame);
+        },
+        Some(receiver),
+    )
+    .await
+    .expect("exchange");
+
+    assert!(matches!(frames[0], ServerFrame::Start { .. }));
+    assert!(matches!(frames[1], ServerFrame::Tool(_)));
+    assert!(matches!(frames[2], ServerFrame::ToolWait(_)));
+    assert!(matches!(frames[3], ServerFrame::ToolResult(_)));
+    assert!(matches!(frames[4], ServerFrame::Done { .. }));
+}
+
+#[tokio::test]
+async fn fetches_the_command_catalog_after_hello() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        send_challenge(&mut stream).await;
+        let (read, mut write) = stream.split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        write
+            .write_all(b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"commands\"]}\n")
+            .await
+            .expect("server hello");
+        let mut request = String::new();
+        reader.read_line(&mut request).await.expect("commands");
+        let value: serde_json::Value = serde_json::from_str(request.trim()).expect("json");
+        assert_eq!(value["type"], "commands");
+        assert_eq!(value["session_id"], "default");
+        write
+            .write_all(
+                b"{\"type\":\"commands\",\"commands\":[{\"name\":\"model\",\"description\":\"Switch model\",\"args_hint\":\"<model>\"}]}\n",
+            )
+            .await
+            .expect("catalog");
+    });
+
+    let catalog = fetch_commands(port, &identity(), "default")
+        .await
+        .expect("catalog");
+    assert_eq!(catalog.commands[0].name, "model");
+}
+
+#[tokio::test]
+async fn deletes_an_agent_session_and_reports_absence() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        send_challenge(&mut stream).await;
+        let (read, mut write) = stream.split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        write
+            .write_all(b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"session-delete\"]}\n")
+            .await
+            .expect("server hello");
+        let mut request = String::new();
+        reader.read_line(&mut request).await.expect("delete");
+        let value: serde_json::Value = serde_json::from_str(request.trim()).expect("json");
+        assert_eq!(value["type"], "delete_session");
+        write
+            .write_all(
+                b"{\"type\":\"delete_session\",\"session_id\":\"default\",\"deleted\":false}\n",
+            )
+            .await
+            .expect("response");
+    });
+
+    assert_eq!(
+        delete_session(port, &identity(), "default")
+            .await
+            .expect("delete"),
+        SessionDeleteResult::AlreadyAbsent
+    );
+}
+
+#[tokio::test]
+async fn reports_unsupported_session_deletion_without_a_request() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (_stream, _prompt) = handshake(stream).await;
+    });
+
+    assert_eq!(
+        delete_session(port, &identity(), "default")
+            .await
+            .expect("delete"),
+        SessionDeleteResult::Unsupported
+    );
+}
+
+#[tokio::test]
+async fn uploads_declared_attachments_after_the_prompt_line() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        send_challenge(&mut stream).await;
+        let (read, mut write) = stream.split();
+        let mut reader = BufReader::new(read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        write
+            .write_all(b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"attachments\"]}\n")
+            .await
+            .expect("server hello");
+        let mut prompt = String::new();
+        reader.read_line(&mut prompt).await.expect("prompt");
+        let value: serde_json::Value = serde_json::from_str(prompt.trim()).expect("json");
+        assert_eq!(value["attachments"][0]["id"], "a1");
+        assert_eq!(value["attachments"][0]["size"], 3);
+        let mut data = Vec::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("chunk");
+            let value: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
+            assert_eq!(value["type"], "attachment");
+            let bytes = {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD
+                    .decode(value["data"].as_str().expect("data"))
+                    .expect("base64")
+            };
+            data.extend(bytes);
+            if data.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(data, b"abc");
+        write
+            .write_all(b"{\"type\":\"start\",\"session_id\":\"default\"}\n{\"type\":\"done\"}\n")
+            .await
+            .expect("frames");
+    });
+
+    let attachments = vec![PendingAttachment {
+        id: "a1".to_owned(),
+        name: "a.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        size: 3,
+        data: b"abc".to_vec(),
+    }];
+    let mut frames = Vec::new();
+    run_exchange_full(
+        port,
+        &identity(),
+        "default",
+        "hi",
+        ExchangeTimeouts::default(),
+        &attachments,
+        |frame| frames.push(frame),
+        None,
+    )
+    .await
+    .expect("exchange");
+    assert!(matches!(frames.last(), Some(ServerFrame::Done { .. })));
+}
+
+#[tokio::test]
+async fn rejects_an_attachment_whose_size_does_not_match_its_bytes() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.expect("accept");
+    });
+    let attachments = vec![PendingAttachment {
+        id: "a1".to_owned(),
+        name: "a.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        size: 10,
+        data: b"abc".to_vec(),
+    }];
+    let error = run_exchange_full(
+        port,
+        &identity(),
+        "default",
+        "hi",
+        ExchangeTimeouts::default(),
+        &attachments,
+        |_| {},
+        None,
+    )
+    .await
+    .expect_err("mismatch");
+    assert_eq!(error.code, ErrorCode::Configuration);
+}
+
+async fn serve_file(mut stream: tokio::net::TcpStream, chunks: Vec<(u64, &'static [u8], bool)>) {
+    send_challenge(&mut stream).await;
+    let (read, mut write) = stream.split();
+    let mut reader = BufReader::new(read);
+    let mut hello = String::new();
+    reader.read_line(&mut hello).await.expect("hello");
+    write
+        .write_all(b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"file-transfer\"]}\n")
+        .await
+        .expect("server hello");
+    let mut request = String::new();
+    reader.read_line(&mut request).await.expect("file_get");
+    for (offset, data, eof) in chunks {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        let line = format!(
+            "{{\"type\":\"file_data\",\"file_id\":\"file-1\",\"offset\":{offset},\"data\":\"{encoded}\",\"eof\":{eof}}}\n"
+        );
+        write.write_all(line.as_bytes()).await.expect("chunk");
+    }
+}
+
+fn offer(content: &[u8]) -> hermes_ygg_app_lib::protocol::FileRef {
+    use sha2::Digest;
+    hermes_ygg_app_lib::protocol::FileRef {
+        id: "file-1".to_owned(),
+        name: "report.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        size: content.len() as u64,
+        sha256: Some(format!("{:x}", sha2::Sha256::digest(content))),
+    }
+}
+
+#[tokio::test]
+async fn downloads_a_file_and_verifies_its_hash() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        serve_file(stream, vec![(0, b"hello ", false), (6, b"world", true)]).await;
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let size = download_file(
+        port,
+        &identity(),
+        &offer(b"hello world"),
+        &destination,
+        None,
+    )
+    .await
+    .expect("download");
+    assert_eq!(size, 11);
+    assert_eq!(std::fs::read(&destination).expect("read"), b"hello world");
+}
+
+#[tokio::test]
+async fn resumes_a_partial_download_from_an_offset() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        serve_file(stream, vec![(6, b"world", true)]).await;
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    std::fs::write(&destination, b"hello ").expect("partial");
+    let size = download_file(
+        port,
+        &identity(),
+        &offer(b"hello world"),
+        &destination,
+        None,
+    )
+    .await
+    .expect("download");
+    assert_eq!(size, 11);
+    assert_eq!(std::fs::read(&destination).expect("read"), b"hello world");
+}
+
+#[tokio::test]
+async fn removes_the_partial_file_when_the_server_sends_too_much() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        serve_file(stream, vec![(0, b"hello world!", true)]).await;
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let error = download_file(
+        port,
+        &identity(),
+        &offer(b"hello world"),
+        &destination,
+        None,
+    )
+    .await
+    .expect_err("excess");
+    assert_eq!(error.code, ErrorCode::Protocol);
+    assert!(!destination.exists());
 }
