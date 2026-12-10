@@ -36,6 +36,8 @@ describe('CI workflows', () => {
     expect(release).toContain('ubuntu-24.04')
     expect(release).toContain('ubuntu-24.04-arm')
     expect(release).toContain('needs: [check, verify]')
+    expect(release).toContain('fail-fast: false')
+    expect(release).toContain('Swatinem/rust-cache@v2')
     expect(release).toContain('scripts/fetch-yggstack.mjs')
     expect(release).toContain('verify-release-assets.mjs')
   })
