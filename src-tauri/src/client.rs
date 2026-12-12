@@ -398,9 +398,17 @@ pub async fn probe_handshake(
 ) -> Result<HandshakeInfo, AppError> {
     let (_, _, hello, elapsed) = connect_and_hello_timed(local_port, identity, timeouts).await?;
     Ok(HandshakeInfo {
-        rtt_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
+        rtt_ms: rtt_millis(elapsed),
         capabilities: hello.capabilities(),
     })
+}
+
+/// Rounds a handshake round trip to whole milliseconds, never truncating a
+/// sub-millisecond exchange to zero: the status must report a positive value
+/// so the UI shows the connection speed on fast links too.
+fn rtt_millis(elapsed: Duration) -> u64 {
+    let micros = elapsed.as_micros();
+    (((micros + 500) / 1000).max(1)).min(u64::MAX as u128) as u64
 }
 
 async fn connect_and_hello(
@@ -922,5 +930,22 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 return Ok(line);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rtt_millis;
+    use std::time::Duration;
+
+    #[test]
+    fn handshake_rtt_never_truncates_to_zero() {
+        assert_eq!(rtt_millis(Duration::from_micros(200)), 1);
+        assert_eq!(rtt_millis(Duration::from_micros(499)), 1);
+        assert_eq!(rtt_millis(Duration::from_micros(500)), 1);
+        assert_eq!(rtt_millis(Duration::from_micros(1_400)), 1);
+        assert_eq!(rtt_millis(Duration::from_micros(1_500)), 2);
+        assert_eq!(rtt_millis(Duration::from_millis(42)), 42);
+        assert_eq!(rtt_millis(Duration::from_micros(42_600)), 43);
     }
 }
