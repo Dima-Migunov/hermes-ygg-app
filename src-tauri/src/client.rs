@@ -11,8 +11,8 @@ use crate::identity::Identity;
 use crate::line_decoder::LineDecoder;
 use crate::protocol::{
     is_valid_session_id, map_server_error, parse_challenge, parse_command_catalog,
-    parse_delete_response, parse_model_catalog, parse_server_frame, parse_server_hello,
-    serialize_commands_request, serialize_delete_request, serialize_hello,
+    parse_delete_response, parse_file_data_start, parse_model_catalog, parse_server_frame,
+    parse_server_hello, serialize_commands_request, serialize_delete_request, serialize_hello,
     serialize_models_request, serialize_ui_response, CommandCatalog, ModelCatalog, ServerFrame,
     ServerHello,
 };
@@ -609,47 +609,62 @@ pub async fn download_file_with_timeout(
             "The server does not support file downloads.",
         ));
     }
+    let binary = hello.capabilities().file_transfer_binary;
     let request = crate::protocol::serialize_file_get(&offer.id, start)?;
     write_line(&mut writer, &request, timeouts.handshake).await?;
 
     let mut position = start;
-    loop {
-        let line = frames
-            .next(idle_timeout, "The file transfer stalled.")
-            .await?;
-        if let Some(message) = line_response_error(&line)? {
-            return Err(AppError::new(
-                crate::errors::ErrorCode::Server,
-                map_server_error(&message),
-            ));
-        }
-        let chunk = crate::protocol::parse_file_data(&line)?;
-        if chunk.file_id != offer.id {
-            return Err(AppError::protocol(
-                "The server sent a chunk for a different file.",
-            ));
-        }
-        if chunk.offset != position {
-            return Err(AppError::protocol(
-                "The server sent a file chunk out of order.",
-            ));
-        }
-        let next = position
-            .checked_add(chunk.data.len() as u64)
-            .ok_or_else(|| AppError::protocol("The file size overflowed."))?;
-        if next > offer.size {
-            drop(file);
-            let _ = std::fs::remove_file(destination);
-            return Err(AppError::protocol(
-                "The server sent more data than the file offer declared.",
-            ));
-        }
-        file.write_all(&chunk.data)
-            .map_err(|error| map_io_error(&error))?;
-        position = next;
-        on_progress(position);
-        if chunk.eof {
-            break;
+    if binary {
+        download_binary_payload(
+            &mut frames,
+            &mut file,
+            destination,
+            offer,
+            start,
+            idle_timeout,
+            &mut on_progress,
+        )
+        .await?;
+        position = offer.size;
+    } else {
+        loop {
+            let line = frames
+                .next(idle_timeout, "The file transfer stalled.")
+                .await?;
+            if let Some(message) = line_response_error(&line)? {
+                return Err(AppError::new(
+                    crate::errors::ErrorCode::Server,
+                    map_server_error(&message),
+                ));
+            }
+            let chunk = crate::protocol::parse_file_data(&line)?;
+            if chunk.file_id != offer.id {
+                return Err(AppError::protocol(
+                    "The server sent a chunk for a different file.",
+                ));
+            }
+            if chunk.offset != position {
+                return Err(AppError::protocol(
+                    "The server sent a file chunk out of order.",
+                ));
+            }
+            let next = position
+                .checked_add(chunk.data.len() as u64)
+                .ok_or_else(|| AppError::protocol("The file size overflowed."))?;
+            if next > offer.size {
+                drop(file);
+                let _ = std::fs::remove_file(destination);
+                return Err(AppError::protocol(
+                    "The server sent more data than the file offer declared.",
+                ));
+            }
+            file.write_all(&chunk.data)
+                .map_err(|error| map_io_error(&error))?;
+            position = next;
+            on_progress(position);
+            if chunk.eof {
+                break;
+            }
         }
     }
     file.flush().map_err(|error| map_io_error(&error))?;
@@ -682,6 +697,116 @@ pub async fn download_file_with_timeout(
         }
     }
     Ok(position)
+}
+
+/// Binary mode: read the header line raw, then stream exactly the counted
+/// payload to `file`. Early EOF or idle timeout keeps the partial file so
+/// the caller can resume by length.
+#[allow(clippy::too_many_arguments)]
+async fn download_binary_payload<R: AsyncRead + Unpin>(
+    frames: &mut FrameReader<R>,
+    file: &mut std::fs::File,
+    destination: &std::path::Path,
+    offer: &crate::protocol::FileRef,
+    start: u64,
+    idle_timeout: Duration,
+    on_progress: &mut impl FnMut(u64),
+) -> Result<(), AppError> {
+    use std::io::Write;
+
+    let mut buffered = frames.take_buffered();
+    let newline = loop {
+        if let Some(index) = buffered.iter().position(|byte| *byte == b'\n') {
+            break index;
+        }
+        if buffered.len() > crate::protocol::MAX_FRAME_BYTES {
+            return Err(AppError::protocol(
+                "The server returned an invalid file download header.",
+            ));
+        }
+        let mut chunk = [0u8; 8192];
+        let read = tokio::time::timeout(idle_timeout, frames.reader.read(&mut chunk))
+            .await
+            .map_err(|_| AppError::timeout("The file transfer stalled."))?
+            .map_err(|error| map_io_error(&error))?;
+        if read == 0 {
+            return Err(AppError::new(
+                ErrorCode::ConnectionClosed,
+                early_close_message(),
+            ));
+        }
+        buffered.extend_from_slice(&chunk[..read]);
+    };
+    if newline > crate::protocol::MAX_FRAME_BYTES {
+        return Err(AppError::protocol(
+            "The server returned an invalid file download header.",
+        ));
+    }
+    let mut line_bytes = &buffered[..newline];
+    if line_bytes.last() == Some(&b'\r') {
+        line_bytes = &line_bytes[..line_bytes.len() - 1];
+    }
+    let line = std::str::from_utf8(line_bytes)
+        .map_err(|_| AppError::protocol("The server sent invalid UTF-8."))?;
+    if let Some(message) = line_response_error(line)? {
+        return Err(AppError::new(
+            crate::errors::ErrorCode::Server,
+            map_server_error(&message),
+        ));
+    }
+    let header = parse_file_data_start(line)?;
+    if header.file_id != offer.id {
+        return Err(AppError::protocol(
+            "The server sent a chunk for a different file.",
+        ));
+    }
+    if header.offset != start {
+        return Err(AppError::protocol(
+            "The server sent a file chunk out of order.",
+        ));
+    }
+    if header.size != offer.size {
+        return Err(AppError::protocol(
+            "The server sent a header for a different file size.",
+        ));
+    }
+
+    let mut position = start;
+    let prefix = buffered.split_off(newline + 1);
+    if prefix.len() as u64 > header.remaining {
+        let _ = std::fs::remove_file(destination);
+        return Err(AppError::protocol(
+            "The server sent more data than the file offer declared.",
+        ));
+    }
+    if !prefix.is_empty() {
+        file.write_all(&prefix)
+            .map_err(|error| map_io_error(&error))?;
+        position += prefix.len() as u64;
+        on_progress(position);
+    }
+
+    let mut buffer = vec![0u8; 256 * 1024];
+    while position < offer.size {
+        let want = buffer
+            .len()
+            .min((offer.size - position).min(usize::MAX as u64) as usize);
+        let read = tokio::time::timeout(idle_timeout, frames.reader.read(&mut buffer[..want]))
+            .await
+            .map_err(|_| AppError::timeout("The file transfer stalled."))?
+            .map_err(|error| map_io_error(&error))?;
+        if read == 0 {
+            return Err(AppError::new(
+                ErrorCode::ConnectionClosed,
+                early_close_message(),
+            ));
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|error| map_io_error(&error))?;
+        position += read as u64;
+        on_progress(position);
+    }
+    Ok(())
 }
 
 fn line_response_error(line: &str) -> Result<Option<String>, AppError> {
@@ -748,6 +873,18 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
     fn set_line_limit(&mut self, max_line_bytes: usize) {
         self.decoder.set_max_line_bytes(max_line_bytes);
+    }
+
+    /// All bytes buffered but not yet consumed, for switching the stream
+    /// to counted raw reads (binary download payload).
+    fn take_buffered(&mut self) -> Vec<u8> {
+        let mut buffered = Vec::new();
+        for line in self.queue.drain(..) {
+            buffered.extend_from_slice(line.as_bytes());
+            buffered.push(b'\n');
+        }
+        buffered.extend(self.decoder.take_pending());
+        buffered
     }
 
     async fn next(&mut self, timeout: Duration, message: &str) -> Result<String, AppError> {

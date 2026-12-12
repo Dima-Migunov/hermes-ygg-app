@@ -127,6 +127,19 @@ file resumes. The client verifies the declared size, the optional SHA-256, and
 the 256 GiB cap, and keeps at most two transfers running. A stalled transfer
 fails after 30 s.
 
+When `file-transfer-binary` is negotiated (both sides list it), the server
+instead answers on the dedicated connection with one header line followed by
+exactly `remaining` raw bytes and then closes:
+
+```json
+{"type":"file_data_start","file_id":"f1","offset":0,"size":1234,"remaining":1234}
+```
+
+Refusals stay pre-payload `file_unavailable` error frames. A connection that
+ends early is resumed by re-sending the current local length as `offset`.
+Every offer now carries a SHA-256 digest computed at any size; the client
+verifies the assembled file in both modes.
+
 ## Deadlines
 
 - 30 s for connect, challenge/hello, and each initial write.

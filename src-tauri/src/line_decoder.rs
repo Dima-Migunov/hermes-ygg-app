@@ -25,6 +25,13 @@ impl LineDecoder {
         self.max_line_bytes = max_line_bytes;
     }
 
+    /// Removes and returns bytes not yet terminated by a newline, for
+    /// callers switching the stream to counted raw reads.
+    pub fn take_pending(&mut self) -> Vec<u8> {
+        self.scanned = 0;
+        std::mem::take(&mut self.pending)
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, AppError> {
         self.pending.extend_from_slice(chunk);
 

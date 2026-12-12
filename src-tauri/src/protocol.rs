@@ -17,6 +17,7 @@ pub const GENERATIVE_UI_FEATURE: &str = "generative-ui";
 pub const UI_CONTROL_FEATURE: &str = "ui-control";
 pub const SESSION_DELETE_FEATURE: &str = "session-delete";
 pub const FILE_TRANSFER_FEATURE: &str = "file-transfer";
+pub const FILE_TRANSFER_BINARY_FEATURE: &str = "file-transfer-binary";
 
 pub const CLIENT_FEATURES: &[&str] = &[
     MODELS_FEATURE,
@@ -26,6 +27,7 @@ pub const CLIENT_FEATURES: &[&str] = &[
     UI_CONTROL_FEATURE,
     SESSION_DELETE_FEATURE,
     FILE_TRANSFER_FEATURE,
+    FILE_TRANSFER_BINARY_FEATURE,
 ];
 
 pub const ERROR_VALUES: [&str; 16] = [
@@ -87,6 +89,7 @@ pub struct Capabilities {
     pub ui_control: bool,
     pub session_delete: bool,
     pub file_transfer: bool,
+    pub file_transfer_binary: bool,
 }
 
 impl Capabilities {
@@ -100,6 +103,7 @@ impl Capabilities {
             ui_control: has(UI_CONTROL_FEATURE),
             session_delete: has(SESSION_DELETE_FEATURE),
             file_transfer: has(FILE_TRANSFER_FEATURE),
+            file_transfer_binary: has(FILE_TRANSFER_BINARY_FEATURE),
         }
     }
 
@@ -691,6 +695,60 @@ pub fn parse_file_data(line: &str) -> Result<FileData, AppError> {
         offset,
         data,
         eof,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDataStart {
+    pub file_id: String,
+    pub offset: u64,
+    pub size: u64,
+    pub remaining: u64,
+}
+
+pub fn parse_file_data_start(line: &str) -> Result<FileDataStart, AppError> {
+    let invalid = || AppError::protocol("The server returned an invalid file download header.");
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(invalid());
+    }
+    let response: Value = serde_json::from_str(line).map_err(|_| invalid())?;
+    if response.get("type").and_then(Value::as_str) != Some("file_data_start") {
+        return Err(invalid());
+    }
+    let file_id = response
+        .get("file_id")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+        .ok_or_else(invalid)?;
+    let offset = response
+        .get("offset")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    let size = response
+        .get("size")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    let remaining = response
+        .get("remaining")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    if size == 0 || size > MAX_FILE_OFFER_BYTES || remaining == 0 {
+        return Err(invalid());
+    }
+    if size.checked_sub(offset) != Some(remaining) {
+        return Err(invalid());
+    }
+    Ok(FileDataStart {
+        file_id: file_id.to_owned(),
+        offset,
+        size,
+        remaining,
     })
 }
 
@@ -1363,19 +1421,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_binary_download_headers_and_rejects_inconsistent_ones() {
+        let header = parse_file_data_start(
+            r#"{"type":"file_data_start","file_id":"file-1","offset":6,"size":11,"remaining":5}"#,
+        )
+        .expect("header");
+        assert_eq!(header.file_id, "file-1");
+        assert_eq!(header.offset, 6);
+        assert_eq!(header.size, 11);
+        assert_eq!(header.remaining, 5);
+        for bad in [
+            r#"{"type":"file_data_start","file_id":"file-1","offset":6,"size":11,"remaining":4}"#,
+            r#"{"type":"file_data_start","file_id":"file-1","offset":11,"size":11,"remaining":0}"#,
+            r#"{"type":"file_data_start","file_id":"file-1","offset":12,"size":11,"remaining":1}"#,
+            r#"{"type":"file_data_start","file_id":"file-1","offset":0,"size":0,"remaining":0}"#,
+            r#"{"type":"file_data_start","file_id":"../x","offset":0,"size":1,"remaining":1}"#,
+            r#"{"type":"file_data_start","file_id":"file-1","offset":0,"size":1}"#,
+            r#"{"type":"file_data","file_id":"file-1","offset":0,"size":1,"remaining":1}"#,
+            r#"{"type":"error","message":"file_unavailable"}"#,
+            "not json",
+        ] {
+            assert!(parse_file_data_start(bad).is_err(), "{bad}");
+        }
+        let padded = format!(
+            r#"{{"type":"file_data_start","file_id":"file-1","offset":0,"size":1,"remaining":1{}}}"#,
+            " ".repeat(MAX_FRAME_BYTES)
+        );
+        assert!(parse_file_data_start(&padded).is_err());
+    }
+
+    #[test]
     fn capabilities_are_intersected_from_features() {
         let hello = ServerHello {
             protocol: 1,
             features: vec![
                 "attachments".to_owned(),
                 "ui-control".to_owned(),
+                "file-transfer".to_owned(),
+                "file-transfer-binary".to_owned(),
                 "future".to_owned(),
             ],
         };
         let caps = hello.capabilities();
         assert!(caps.attachments);
         assert!(caps.ui_control);
-        assert!(!caps.file_transfer);
+        assert!(caps.file_transfer);
+        assert!(caps.file_transfer_binary);
         assert_eq!(caps.line_cap(), MAX_UI_FRAME_BYTES);
         assert_eq!(Capabilities::from_features(&[]).line_cap(), MAX_FRAME_BYTES);
     }

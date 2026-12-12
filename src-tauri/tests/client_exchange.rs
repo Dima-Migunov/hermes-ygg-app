@@ -841,6 +841,220 @@ async fn removes_the_file_when_the_hash_does_not_match() {
     assert!(!destination.exists());
 }
 
+async fn binary_expect(
+    mut stream: TcpStream,
+    expected_offset: u64,
+) -> tokio::net::tcp::OwnedWriteHalf {
+    send_challenge(&mut stream).await;
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    let mut hello = String::new();
+    reader.read_line(&mut hello).await.expect("hello");
+    write
+        .write_all(
+            b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"file-transfer\",\"file-transfer-binary\"]}\n",
+        )
+        .await
+        .expect("server hello");
+    let mut request = String::new();
+    reader.read_line(&mut request).await.expect("file_get");
+    let value: serde_json::Value = serde_json::from_str(request.trim()).expect("request json");
+    assert_eq!(value["type"], "file_get");
+    assert_eq!(value["offset"], expected_offset);
+    write
+}
+
+fn binary_header(offset: u64, size: u64) -> Vec<u8> {
+    format!(
+        "{{\"type\":\"file_data_start\",\"file_id\":\"file-1\",\"offset\":{offset},\"size\":{size},\"remaining\":{}}}\n",
+        size - offset
+    )
+    .into_bytes()
+}
+
+fn binary_content() -> Vec<u8> {
+    (0u16..=255)
+        .map(|byte| byte as u8)
+        .cycle()
+        .take(100_003)
+        .collect()
+}
+
+#[tokio::test]
+async fn downloads_a_binary_file_and_verifies_its_hash() {
+    let content = binary_content();
+    let (listener, port) = bind().await;
+    let server_content = content.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut write = binary_expect(stream, 0).await;
+        let mut response = binary_header(0, server_content.len() as u64);
+        response.extend_from_slice(&server_content);
+        write.write_all(&response).await.expect("payload");
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let size = download_file(port, &identity(), &offer(&content), &destination, None)
+        .await
+        .expect("download");
+    assert_eq!(size, content.len() as u64);
+    assert_eq!(std::fs::read(&destination).expect("read"), content);
+}
+
+#[tokio::test]
+async fn resumes_a_binary_download_from_an_offset() {
+    let content = binary_content();
+    let (listener, port) = bind().await;
+    let server_content = content.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut write = binary_expect(stream, 1000).await;
+        let mut response = binary_header(1000, server_content.len() as u64);
+        response.extend_from_slice(&server_content[1000..]);
+        write.write_all(&response).await.expect("payload");
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    std::fs::write(&destination, &content[..1000]).expect("partial");
+    let size = download_file(port, &identity(), &offer(&content), &destination, None)
+        .await
+        .expect("download");
+    assert_eq!(size, content.len() as u64);
+    assert_eq!(std::fs::read(&destination).expect("read"), content);
+}
+
+#[tokio::test]
+async fn binary_short_stream_keeps_the_partial_file_and_resumes() {
+    let content = binary_content();
+    let (listener, port) = bind().await;
+    let server_content = content.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut write = binary_expect(stream, 0).await;
+        let mut response = binary_header(0, server_content.len() as u64);
+        response.extend_from_slice(&server_content[..5000]);
+        write.write_all(&response).await.expect("prefix");
+        drop(write);
+        let (stream, _) = listener.accept().await.expect("second accept");
+        let mut write = binary_expect(stream, 5000).await;
+        let mut response = binary_header(5000, server_content.len() as u64);
+        response.extend_from_slice(&server_content[5000..]);
+        write.write_all(&response).await.expect("suffix");
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let error = download_file(port, &identity(), &offer(&content), &destination, None)
+        .await
+        .expect_err("truncated");
+    assert_eq!(error.code, ErrorCode::ConnectionClosed);
+    assert_eq!(
+        std::fs::read(&destination).expect("partial"),
+        content[..5000]
+    );
+    let size = download_file(port, &identity(), &offer(&content), &destination, None)
+        .await
+        .expect("resume");
+    assert_eq!(size, content.len() as u64);
+    assert_eq!(std::fs::read(&destination).expect("read"), content);
+}
+
+#[tokio::test]
+async fn rejects_a_tampered_binary_download() {
+    let content = binary_content();
+    let (listener, port) = bind().await;
+    let mut tampered = content.clone();
+    tampered[42] ^= 0xff;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut write = binary_expect(stream, 0).await;
+        let mut response = binary_header(0, tampered.len() as u64);
+        response.extend_from_slice(&tampered);
+        write.write_all(&response).await.expect("payload");
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let error = download_file(port, &identity(), &offer(&content), &destination, None)
+        .await
+        .expect_err("tampered");
+    assert_eq!(error.code, ErrorCode::Protocol);
+    assert!(!destination.exists());
+}
+
+#[tokio::test]
+async fn binary_refusal_writes_no_payload() {
+    let content = binary_content();
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut write = binary_expect(stream, 0).await;
+        write
+            .write_all(b"{\"type\":\"error\",\"message\":\"file_unavailable\"}\n")
+            .await
+            .expect("refusal");
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let error = download_file(port, &identity(), &offer(&content), &destination, None)
+        .await
+        .expect_err("refused");
+    assert_eq!(error.code, ErrorCode::Server);
+    assert_eq!(std::fs::read(&destination).expect("empty"), b"");
+}
+
+#[tokio::test]
+async fn binary_invalid_first_line_fails_without_assembly() {
+    let content = binary_content();
+    let (listener, port) = bind().await;
+    let server_content = content.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut write = binary_expect(stream, 0).await;
+        let mut response = b"garbage-line\n".to_vec();
+        response.extend_from_slice(&server_content);
+        write.write_all(&response).await.expect("garbage");
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let error = download_file(port, &identity(), &offer(&content), &destination, None)
+        .await
+        .expect_err("garbage");
+    assert_eq!(error.code, ErrorCode::Protocol);
+    assert_eq!(std::fs::read(&destination).expect("empty"), b"");
+}
+
+#[tokio::test]
+async fn stops_a_stalled_binary_download_and_keeps_the_partial_file() {
+    let content = binary_content();
+    let (listener, port) = bind().await;
+    let server_content = content.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut write = binary_expect(stream, 0).await;
+        let mut response = binary_header(0, server_content.len() as u64);
+        response.extend_from_slice(&server_content[..5000]);
+        write.write_all(&response).await.expect("prefix");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("report.txt");
+    let error = download_file_with_timeout(
+        port,
+        &identity(),
+        &offer(&content),
+        &destination,
+        None,
+        Duration::from_millis(200),
+        |_| {},
+    )
+    .await
+    .expect_err("stalled");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(
+        std::fs::read(&destination).expect("partial"),
+        content[..5000]
+    );
+}
+
 #[tokio::test]
 async fn keeps_the_write_half_open_when_there_is_no_control_task() {
     let (listener, port) = bind().await;
