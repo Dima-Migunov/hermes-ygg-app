@@ -313,12 +313,54 @@ impl SidecarManager {
         }
     }
 
-    /// Restarts a crashed child with bounded exponential backoff.
+    /// Restarts a crashed child and retries the handshake probe until an RTT is known.
     pub async fn monitor(self: Arc<Self>) {
+        let mut next_probe = tokio::time::Instant::now();
+        let mut probe_backoff = Duration::from_secs(2);
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if self.shutting_down.load(Ordering::SeqCst) {
                 return;
+            }
+
+            if tokio::time::Instant::now() >= next_probe {
+                let port = {
+                    let inner = self.inner.lock().await;
+                    inner.local_port.filter(|_| inner.rtt_ms.is_none())
+                };
+                if let Some(port) = port {
+                    // A cold Yggdrasil route often misses the 2 s start-up probe;
+                    // keep probing so the status shows the handshake RTT.
+                    if let Ok(info) = crate::client::probe_handshake(
+                        port,
+                        &self.identity,
+                        crate::client::ExchangeTimeouts {
+                            handshake: Duration::from_secs(5),
+                            turn: Duration::from_secs(5),
+                        },
+                    )
+                    .await
+                    {
+                        let updated = {
+                            let mut inner = self.inner.lock().await;
+                            if inner.local_port == Some(port) && inner.rtt_ms.is_none() {
+                                inner.rtt_ms = Some(info.rtt_ms);
+                                inner.capabilities = info.capabilities;
+                                inner.capabilities_probed = true;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if updated {
+                            probe_backoff = Duration::from_secs(2);
+                            self.emit(ConnectionStatus::connected_with_rtt(info.rtt_ms));
+                        }
+                    } else {
+                        probe_backoff = (probe_backoff * 2).min(Duration::from_secs(30));
+                    }
+                }
+                next_probe = tokio::time::Instant::now() + probe_backoff;
             }
 
             let (exited, ticket, backoff) = {

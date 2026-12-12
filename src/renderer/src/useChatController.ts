@@ -14,6 +14,9 @@ function messageOf(error: unknown): string {
   return typeof error === 'string' ? error : 'An unexpected error occurred.'
 }
 
+// A cold Yggdrasil route can fail the first catalog request; retry while connected.
+const MODEL_CATALOG_RETRY_DELAYS_MS = [2_000, 4_000, 8_000]
+
 export interface ChatController {
   state: ChatState
   createSession(): Promise<void>
@@ -66,17 +69,24 @@ export function useChatController(): ChatController {
     if (pending) return pending
     const sequence = nextModelFetch(sessionId)
     const request = (async () => {
-      try {
-        const catalog = await bridge.modelsCatalog(sessionId)
-        if (sequence !== modelFetchSeq.current.get(sessionId)) return
-        dispatch({ type: 'model/catalog-loaded', sessionId, catalog })
-      } catch (error) {
-        if (sequence !== modelFetchSeq.current.get(sessionId)) return
-        if (
-          error instanceof Error &&
-          (error as Error & { code?: string }).code === 'not-found'
-        ) {
-          dispatch({ type: 'model/catalog-unsupported', sessionId })
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const catalog = await bridge.modelsCatalog(sessionId)
+          if (sequence !== modelFetchSeq.current.get(sessionId)) return
+          dispatch({ type: 'model/catalog-loaded', sessionId, catalog })
+          return
+        } catch (error) {
+          if (sequence !== modelFetchSeq.current.get(sessionId)) return
+          if (
+            error instanceof Error &&
+            (error as Error & { code?: string }).code === 'not-found'
+          ) {
+            dispatch({ type: 'model/catalog-unsupported', sessionId })
+            return
+          }
+          const delay = MODEL_CATALOG_RETRY_DELAYS_MS[attempt]
+          if (delay === undefined || stateRef.current.connection.state !== 'connected') return
+          await new Promise((resolve) => setTimeout(resolve, delay))
         }
       }
     })()

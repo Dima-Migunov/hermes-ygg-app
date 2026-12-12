@@ -1,6 +1,6 @@
 {
   "name": "hermes-ygg-app",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Desktop client for the Hermes Agent Yggdrasil channel",
   "type": "module",
   "license": "MIT",

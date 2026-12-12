@@ -1,6 +1,7 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Base application theme. -->
     <style name="Theme.hermes_ygg_app" parent="Theme.Material3.DayNight.NoActionBar">
-        <!-- Customize your theme here. -->
+        <!-- Matches the renderer's light background behind the system bars. -->
+        <item name="android:windowBackground">#F7F8FA</item>
     </style>
 </resources>
