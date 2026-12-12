@@ -73,13 +73,14 @@ All builds and tests run in the project container; the host only needs Docker.
 ```bash
 docker build -t hermes-ygg-builder container
 mkdir -p .cache/home .cache/cargo .cache/target
-docker run --rm -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" \
+docker run --rm --cpus=6 -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" \
   -e HOME=/work/.cache/home -e CARGO_HOME=/work/.cache/cargo \
   -e CARGO_TARGET_DIR=/work/.cache/target \
   hermes-ygg-builder npm ci
 ```
 
-Add the same `docker run` arguments to the commands below.
+Add the same `docker run` arguments (including `--cpus=6`, which caps the container at six
+cores so tests don't saturate the host CPU) to the commands below.
 
 | Task | Command |
 | --- | --- |
