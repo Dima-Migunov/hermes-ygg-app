@@ -697,7 +697,8 @@ pub async fn download_file_with_timeout(
             sha2::Digest::update(&mut hasher, &buffer[..read]);
         }
         let digest = sha2::Digest::finalize(hasher);
-        if format!("{digest:x}") != *expected {
+        let digest_hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        if digest_hex != *expected {
             let _ = std::fs::remove_file(destination);
             return Err(AppError::protocol(
                 "The downloaded file failed its SHA-256 check.",

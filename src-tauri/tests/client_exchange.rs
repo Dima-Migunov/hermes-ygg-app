@@ -648,12 +648,16 @@ async fn serve_file(mut stream: tokio::net::TcpStream, chunks: Vec<(u64, &'stati
 
 fn offer(content: &[u8]) -> hermes_ygg_app_lib::protocol::FileRef {
     use sha2::Digest;
+    let digest: String = sha2::Sha256::digest(content)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     hermes_ygg_app_lib::protocol::FileRef {
         id: "file-1".to_owned(),
         name: "report.txt".to_owned(),
         mime: "text/plain".to_owned(),
         size: content.len() as u64,
-        sha256: Some(format!("{:x}", sha2::Sha256::digest(content))),
+        sha256: Some(digest),
     }
 }
 
