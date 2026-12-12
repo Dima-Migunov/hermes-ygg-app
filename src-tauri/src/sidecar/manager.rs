@@ -39,6 +39,7 @@ pub struct SidecarManager {
     backend: NodeBackend,
     identity: Identity,
     conf_path: PathBuf,
+    pid_path: PathBuf,
     peers: Vec<String>,
     inner: Mutex<Inner>,
     status: StatusCallback,
@@ -85,6 +86,7 @@ impl SidecarManager {
             backend,
             identity,
             conf_path: state_dir.join("ygg.conf"),
+            pid_path: state_dir.join("yggstack.pid"),
             peers,
             inner: Mutex::new(Inner {
                 child: None,
@@ -177,6 +179,16 @@ impl SidecarManager {
     /// (Re)starts one sidecar process, optionally adding the local TCP mapping.
     pub async fn start(&self, ticket: Option<Ticket>) -> Result<ConnectionStatus, AppError> {
         self.shutting_down.store(false, Ordering::SeqCst);
+        // A crash or force-quit can leave the previous node alive; two nodes
+        // with one key break the mesh route, so the new run starts clean.
+        #[cfg(all(unix, not(target_os = "android")))]
+        {
+            let pid_path = self.pid_path.clone();
+            let conf_path = self.conf_path.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || cleanup_stale_sidecar(&pid_path, &conf_path))
+                    .await;
+        }
         // The executable is verified before every spawn, not only at startup.
         // The Android AAR node has no executable to verify; its integrity
         // comes from the signed APK.
@@ -216,6 +228,9 @@ impl SidecarManager {
                             error.kind()
                         ))
                     })?;
+                if let Some(pid) = child.id() {
+                    let _ = std::fs::write(&self.pid_path, pid.to_string());
+                }
                 inner.child = Some(child);
             }
             #[cfg(target_os = "android")]
@@ -443,6 +458,69 @@ impl SidecarManager {
     }
 }
 
+fn parse_pid(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn process_matches_conf(pid: u32, conf_path: &Path) -> bool {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .ok()
+                .map(|output| output.stdout)
+        });
+    let Some(cmdline) = cmdline else {
+        return false;
+    };
+    String::from_utf8_lossy(&cmdline)
+        .replace('\0', " ")
+        .contains(&*conf_path.to_string_lossy())
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Terminates a yggstack left behind by an unclean exit of a previous run.
+/// The PID is trusted only when its command line names this config file, so
+/// a recycled PID is never killed.
+#[cfg(all(unix, not(target_os = "android")))]
+fn cleanup_stale_sidecar(pid_path: &Path, conf_path: &Path) {
+    // shortcut: Unix only; the Windows build can still inherit an orphan after
+    // a crash. Add a tasklist/`taskkill` branch when Windows crash reports appear.
+    let Ok(text) = std::fs::read_to_string(pid_path) else {
+        return;
+    };
+    let Some(pid) = parse_pid(&text) else {
+        return;
+    };
+    if pid == std::process::id() || !process_matches_conf(pid, conf_path) {
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if !process_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+}
+
 async fn stop_child(inner: &mut Inner) {
     if let Some(mut child) = inner.child.take() {
         let _ = child.start_kill();
@@ -511,5 +589,28 @@ mod tests {
     fn selects_a_free_loopback_port() {
         let port = select_local_port().expect("port");
         assert!(port > 0);
+    }
+
+    #[test]
+    fn parses_only_positive_pids() {
+        assert_eq!(parse_pid("4242\n"), Some(4242));
+        assert_eq!(parse_pid(" 7 "), Some(7));
+        for bad in ["", "0", "-1", "12x", "1 2"] {
+            assert_eq!(parse_pid(bad), None, "{bad:?}");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn ignores_a_pid_that_does_not_run_our_config() {
+        // The test process itself is alive but was not started with this conf.
+        assert!(!process_matches_conf(
+            std::process::id(),
+            Path::new("/nonexistent/ygg.conf")
+        ));
+        cleanup_stale_sidecar(
+            Path::new("/nonexistent/yggstack.pid"),
+            Path::new("/nonexistent/ygg.conf"),
+        );
     }
 }
