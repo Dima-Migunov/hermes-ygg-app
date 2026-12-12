@@ -16,6 +16,15 @@ use crate::ticket::Ticket;
 pub type StatusCallback = Arc<dyn Fn(ConnectionStatus) + Send + Sync>;
 pub type BinaryVerifier = Arc<dyn Fn(&Path) -> Result<(), AppError> + Send + Sync>;
 
+/// How the Yggdrasil node runs: a spawned `yggstack` child process on
+/// desktop, or the in-process gomobile node on Android. Both expose the
+/// same loopback TCP mapping, so the rest of the manager is shared.
+enum NodeBackend {
+    Process(PathBuf),
+    #[cfg(target_os = "android")]
+    Android(Arc<crate::android_node::AndroidNode<tauri::Wry>>),
+}
+
 struct Inner {
     child: Option<Child>,
     local_port: Option<u16>,
@@ -27,7 +36,7 @@ struct Inner {
 }
 
 pub struct SidecarManager {
-    binary: PathBuf,
+    backend: NodeBackend,
     identity: Identity,
     conf_path: PathBuf,
     peers: Vec<String>,
@@ -47,9 +56,33 @@ impl SidecarManager {
         state_dir: &Path,
         status: StatusCallback,
     ) -> Result<Self, AppError> {
+        Self::with_backend(
+            NodeBackend::Process(binary.into()),
+            identity,
+            state_dir,
+            status,
+        )
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn with_android_node(
+        node: Arc<crate::android_node::AndroidNode<tauri::Wry>>,
+        identity: Identity,
+        state_dir: &Path,
+        status: StatusCallback,
+    ) -> Result<Self, AppError> {
+        Self::with_backend(NodeBackend::Android(node), identity, state_dir, status)
+    }
+
+    fn with_backend(
+        backend: NodeBackend,
+        identity: Identity,
+        state_dir: &Path,
+        status: StatusCallback,
+    ) -> Result<Self, AppError> {
         let peers = config::bundled_peers()?;
         Ok(Self {
-            binary: binary.into(),
+            backend,
             identity,
             conf_path: state_dir.join("ygg.conf"),
             peers,
@@ -145,7 +178,13 @@ impl SidecarManager {
     pub async fn start(&self, ticket: Option<Ticket>) -> Result<ConnectionStatus, AppError> {
         self.shutting_down.store(false, Ordering::SeqCst);
         // The executable is verified before every spawn, not only at startup.
-        (self.verifier)(&self.binary)?;
+        // The Android AAR node has no executable to verify; its integrity
+        // comes from the signed APK.
+        #[cfg(not(target_os = "android"))]
+        {
+            let NodeBackend::Process(binary) = &self.backend;
+            (self.verifier)(binary)?;
+        }
         self.emit(ConnectionStatus::connecting());
 
         let mut inner = self.inner.lock().await;
@@ -161,18 +200,35 @@ impl SidecarManager {
         };
         inner.local_port = local_port;
 
-        let args = sidecar_args(&self.conf_path, ticket.as_ref(), local_port);
-        let child = Command::new(&self.binary)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                AppError::sidecar(format!("yggstack could not be started ({}).", error.kind()))
-            })?;
-        inner.child = Some(child);
+        match &self.backend {
+            NodeBackend::Process(binary) => {
+                let args = sidecar_args(&self.conf_path, ticket.as_ref(), local_port);
+                let child = Command::new(binary)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|error| {
+                        AppError::sidecar(format!(
+                            "yggstack could not be started ({}).",
+                            error.kind()
+                        ))
+                    })?;
+                inner.child = Some(child);
+            }
+            #[cfg(target_os = "android")]
+            NodeBackend::Android(node) => {
+                let mapping = match (&ticket, local_port) {
+                    (Some(ticket), Some(port)) => ticket.local_mapping(port),
+                    _ => String::new(),
+                };
+                let peers = self.peers.join("\n");
+                node.start(self.identity.key_hex(), &peers, &mapping)
+                    .await?;
+            }
+        }
 
         if let Some(port) = local_port {
             let ready = self.wait_until_ready(&mut inner, port).await;
@@ -310,12 +366,38 @@ impl SidecarManager {
         self.shutting_down.store(true, Ordering::SeqCst);
         let mut inner = self.inner.lock().await;
         stop_child(&mut inner).await;
+        #[cfg(target_os = "android")]
+        if let NodeBackend::Android(node) = &self.backend {
+            let _ = node.stop().await;
+        }
         inner.local_port = None;
         inner.ticket = None;
         inner.rtt_ms = None;
         inner.capabilities = crate::protocol::Capabilities::default();
         inner.capabilities_probed = false;
         self.emit(ConnectionStatus::disconnected());
+    }
+
+    /// Stops the node for Android suspension but keeps the ticket, so
+    /// `resume` reconnects exactly where the session left off.
+    pub async fn suspend(&self) {
+        let mut inner = self.inner.lock().await;
+        stop_child(&mut inner).await;
+        #[cfg(target_os = "android")]
+        if let NodeBackend::Android(node) = &self.backend {
+            let _ = node.stop().await;
+        }
+        inner.local_port = None;
+        inner.rtt_ms = None;
+        inner.capabilities = crate::protocol::Capabilities::default();
+        inner.capabilities_probed = false;
+        self.emit(ConnectionStatus::disconnected());
+    }
+
+    /// Restarts the node with the ticket kept by `suspend` (or none).
+    pub async fn resume(&self) -> Result<ConnectionStatus, AppError> {
+        let ticket = self.inner.lock().await.ticket.clone();
+        self.start(ticket).await
     }
 }
 

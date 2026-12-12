@@ -89,8 +89,109 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
+  android:
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the pinned toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "node=$(node scripts/toolchain.mjs node)" >> "$GITHUB_OUTPUT"
+          echo "ndk=$(node scripts/toolchain.mjs ndk)" >> "$GITHUB_OUTPUT"
+          echo "go=$(node scripts/toolchain.mjs go)" >> "$GITHUB_OUTPUT"
+          echo "gomobile=$(node scripts/toolchain.mjs gomobile)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.toolchain.outputs.node }}
+          cache: npm
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ steps.toolchain.outputs.go }}
+      - uses: android-actions/setup-android@v4
+      - name: Install the Android SDK, build tools, and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "sdkmanager --install $(node scripts/toolchain.mjs sdkmanager)"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$(node scripts/toolchain.mjs ndk)" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$(node scripts/toolchain.mjs ndk)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          key: android-arm64
+      - run: npm ci
+      - run: npm run tauri:check
+      - name: Require the Android signing material
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in \
+            ANDROID_KEYSTORE_BASE64 \
+            ANDROID_KEYSTORE_PASSWORD \
+            ANDROID_KEY_ALIAS \
+            ANDROID_KEY_PASSWORD
+          do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required secret $name"
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - name: Configure the release keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          keystore="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          cat > src-tauri/gen/android/key.properties <<EOF
+          storeFile=$keystore
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+      - name: Install gomobile and build the Yggdrasil node AAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install golang.org/x/mobile/cmd/gomobile@${{ steps.toolchain.outputs.gomobile }}
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          (cd android/yggstackmobile && go test ./...)
+          bash scripts/build-android-aar.sh
+      - name: Build the Android APK
+        run: npx tauri android build --apk --target aarch64
+      - name: Verify the APK signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)
+          test -n "$apk"
+          build_tools=$(node -p "require('./.toolchain.json').androidBuildTools[0]")
+          "$ANDROID_HOME/build-tools/$build_tools/apksigner" verify --print-certs "$apk"
+      - name: Upload the Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: installers-android-arm64
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
   publish:
-    needs: [check, build]
+    needs: [check, build, android]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

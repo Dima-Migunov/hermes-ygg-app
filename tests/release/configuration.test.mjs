@@ -27,10 +27,12 @@ describe('tauri configuration', () => {
     expect(config.bundle.resources).toContain('../sidecar/LICENSE-yggdrasil.txt')
   })
 
-  it('ships no Android surface yet', () => {
+  it('keeps the desktop bundle unchanged and overrides it for Android', () => {
     const text = read('src-tauri/tauri.conf.json')
     expect(text).not.toContain('android')
     expect(config.bundle.targets).toEqual(['deb', 'appimage', 'nsis', 'dmg', 'app'])
+    const android = JSON.parse(read('src-tauri/tauri.android.conf.json'))
+    expect(android.bundle.externalBin).toEqual([])
   })
 })
 

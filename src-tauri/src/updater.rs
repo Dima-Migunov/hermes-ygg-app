@@ -1,3 +1,4 @@
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -51,6 +52,7 @@ impl UpdaterState {
         }
     }
 
+    #[cfg(any(desktop, test))]
     fn available(current_version: &str, version: &str) -> Self {
         Self {
             phase: UpdaterPhase::Available,

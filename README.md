@@ -63,19 +63,19 @@ operator must allowlist the new one.
 - System / Light / Dark appearance.
 - Connection states: disconnected, connecting, connected, error.
 - User-safe errors, including the `/ygg_allow` hint for `unauthorized`.
-- No attachments, generative UI, command palette, auto-updates, or Android in
-  this release line.
+- Android arm64 (API 24+) with an in-process Yggdrasil node; the APK is
+  side-loaded, desktop platforms use the bundled `yggstack` sidecar.
 
 ## Development
 
 All builds and tests run in the project container; the host only needs Docker.
 
 ```bash
-docker build -t hermes-ygg-builder container
-mkdir -p .cache/home .cache/cargo .cache/target
+docker build -f container/Dockerfile -t hermes-ygg-builder .
+mkdir -p .cache/home .cache/cargo .cache/target .cache/gradle
 docker run --rm --cpus=6 -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" \
   -e HOME=/work/.cache/home -e CARGO_HOME=/work/.cache/cargo \
-  -e CARGO_TARGET_DIR=/work/.cache/target \
+  -e CARGO_TARGET_DIR=/work/.cache/target -e GRADLE_USER_HOME=/work/.cache/gradle \
   hermes-ygg-builder npm ci
 ```
 
@@ -93,6 +93,9 @@ cores so tests don't saturate the host CPU) to the commands below.
 | Rust format | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` |
 | Version consistency | `npm run tauri:check` |
 | Platform installers | `npm run package` |
+| Android node Go tests | `(cd android/yggstackmobile && go test ./...)` |
+| Android node AAR | `bash scripts/build-android-aar.sh` |
+| Debug APK | `npx tauri android build --apk --target aarch64 --debug` |
 
 Run the app locally:
 

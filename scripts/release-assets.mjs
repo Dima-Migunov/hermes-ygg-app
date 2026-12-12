@@ -24,6 +24,9 @@ export const RELEASE_ASSETS = Object.freeze([
   Object.freeze({ kind: 'AppImage.tar.gz.sig', platform: 'linux', arch: 'arm64' }),
   Object.freeze({ kind: 'deb', platform: 'linux', arch: 'amd64' }),
   Object.freeze({ kind: 'deb', platform: 'linux', arch: 'arm64' }),
+  // The APK is side-loaded: it is checksummed and published with the
+  // release but never enters the updater manifest (no in-app install).
+  Object.freeze({ kind: 'apk', platform: 'android', arch: 'arm64' }),
   Object.freeze({ kind: 'json', platform: 'all', arch: 'all' }),
 ])
 
@@ -74,6 +77,7 @@ const ASSET_SUFFIXES = [
   ['.dmg', { kind: 'dmg', platform: 'mac', arch: 'arm64' }],
   ['.AppImage', { kind: 'AppImage', platform: 'linux' }],
   ['.deb', { kind: 'deb', platform: 'linux' }],
+  ['.apk', { kind: 'apk', platform: 'android', arch: 'arm64' }],
 ]
 
 function classify(name) {

@@ -36,6 +36,7 @@ async function fixture() {
     'hermes-ygg-app-0.1.0-linux-arm64.AppImage.tar.gz.sig',
     'hermes-ygg-app_0.1.0_amd64.deb',
     'hermes-ygg-app_0.1.0_arm64.deb',
+    'hermes-ygg-app_0.1.0_arm64.apk',
   ]
   await mkdir(input, { recursive: true })
   for (const name of names) {
@@ -50,19 +51,19 @@ afterEach(async () => {
 })
 
 describe('release assets', () => {
-  it('publishes the six installers, updater artifacts, and notices', () => {
+  it('publishes the six installers, updater artifacts, the APK, and notices', () => {
     const names = expectedAssetNames(VERSION)
-    expect(names).toHaveLength(17)
+    expect(names).toHaveLength(18)
     expect(names.filter((name) => name.endsWith('.exe'))).toHaveLength(1)
     expect(names.filter((name) => name.endsWith('.exe.sig'))).toHaveLength(1)
     expect(names.filter((name) => name.endsWith('.dmg'))).toHaveLength(1)
     expect(names.filter((name) => name.endsWith('.AppImage'))).toHaveLength(2)
     expect(names.filter((name) => name.endsWith('.deb'))).toHaveLength(2)
+    expect(names).toContain('hermes-ygg-app-0.1.0-android-arm64.apk')
     expect(names).toContain('latest.json')
     expect(names).toContain('SHA256SUMS.txt')
     expect(names).toContain('LICENSE-yggdrasil.txt')
     expect(names).toContain('YGGSTACK-NOTICE.txt')
-    expect(names.some((name) => name.includes('apk'))).toBe(false)
   })
 
   it('keeps deterministic names for a version and target', () => {
@@ -71,6 +72,9 @@ describe('release assets', () => {
     )
     expect(publishedName({ kind: 'deb', version: VERSION, arch: 'arm64' })).toBe(
       'hermes-ygg-app-0.1.0-linux-arm64.deb',
+    )
+    expect(publishedName({ kind: 'apk', version: VERSION, arch: 'arm64' })).toBe(
+      'hermes-ygg-app-0.1.0-android-arm64.apk',
     )
     expect(publishedName({ kind: 'json', version: VERSION, arch: 'all' })).toBe('latest.json')
   })
@@ -87,7 +91,8 @@ describe('release assets', () => {
     const sums = await readFile(join(output, 'SHA256SUMS.txt'), 'utf8')
     expect(sums).toContain('yggstack-x86_64-unknown-linux-gnu')
     expect(sums).toContain('hermes-ygg-app-0.1.0-linux-arm64.deb')
-    expect(await verifyChecksums(output)).toBe(20)
+    expect(sums).toContain('hermes-ygg-app-0.1.0-android-arm64.apk')
+    expect(await verifyChecksums(output)).toBe(21)
   })
 
   it('writes a signed manifest with every desktop target', async () => {
@@ -118,6 +123,14 @@ describe('release assets', () => {
     await collectAssets({ inputDirs: [input], outputDir: output, version: VERSION })
     await writeFile(join(output, 'hermes-ygg-app-0.1.0-linux-amd64.deb'), 'tampered')
     await expect(verifyChecksums(output)).rejects.toThrow('Checksum mismatch')
+  })
+
+  it('rejects a complete desktop set without the Android APK', async () => {
+    const { input, output } = await fixture()
+    await rm(join(input, 'hermes-ygg-app_0.1.0_arm64.apk'))
+    await expect(
+      collectAssets({ inputDirs: [input], outputDir: output, version: VERSION }),
+    ).rejects.toThrow('Missing android/arm64 apk artifact.')
   })
 
   it('rejects an incomplete artifact set', async () => {

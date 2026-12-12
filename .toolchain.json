@@ -1,0 +1,7 @@
+{
+  "androidPlatforms": ["24", "37.0", "37.2"],
+  "androidBuildTools": ["37.0.0"],
+  "androidNdk": "30.0.16248370",
+  "goVersion": "1.27.4",
+  "gomobileVersion": "v0.0.0-20261210021432-8278c22f72ca"
+}

@@ -1,3 +1,4 @@
+pub mod android_node;
 pub mod attachments;
 pub mod catalogs;
 pub mod client;
@@ -17,11 +18,13 @@ pub mod storage;
 pub mod ticket;
 pub mod updater;
 
+#[cfg(desktop)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use tauri::webview::{NewWindowResponse, WebviewWindowBuilder};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl};
+#[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
 use crate::catalogs::CatalogCache;
@@ -32,15 +35,19 @@ use crate::prompt::PromptCoordinator;
 use crate::protocol::AppNotice;
 use crate::protocol::ConnectionStatus;
 use crate::sessions::SessionStore;
+use crate::sidecar::config as sidecar_config;
+#[cfg(desktop)]
+use crate::sidecar::install;
 use crate::sidecar::manager::SidecarManager;
-use crate::sidecar::{config as sidecar_config, install};
 use crate::state::AppState;
 use crate::storage::atomic_file;
 use crate::storage::config::{config_path, ConfigStore};
 use crate::updater::UpdaterController;
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(android_node::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init());
@@ -112,15 +119,23 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         ))
     })?;
 
-    let binary = install::locate_and_verify()?;
     // Validate the peer snapshot before generating a key: a broken bootstrap
     // must not create a new identity.
     sidecar_config::bundled_peers()?;
+    #[cfg(desktop)]
+    let binary = install::locate_and_verify()?;
+    #[cfg(desktop)]
     let identity = sidecar_config::ensure_identity(
         &binary,
         &data_dir.join("ygg.key"),
         &data_dir.join("ygg.conf"),
     )?;
+    // On Android there is no sidecar executable to generate the key with;
+    // the Rust generator writes the identical seed||public hex form.
+    #[cfg(not(desktop))]
+    let identity = crate::identity::Identity::load_or_generate(&data_dir.join("ygg.key"), || {
+        Ok(crate::identity::generate_key_hex())
+    })?;
 
     let mut notices = Vec::new();
     let mut config_store = ConfigStore::new(config_path(&data_dir));
@@ -145,7 +160,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
     }
 
     let events: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let sidecar = Arc::new(SidecarManager::new(binary, identity.clone(), &data_dir, {
+    let status_callback: crate::sidecar::manager::StatusCallback = {
         let events = Arc::clone(&events);
         let handle = app.handle().clone();
         Arc::new(move |status: ConnectionStatus| {
@@ -163,7 +178,27 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
             }
             events.connection_status(status);
         })
-    })?);
+    };
+    #[cfg(desktop)]
+    let sidecar = Arc::new(SidecarManager::new(
+        binary,
+        identity.clone(),
+        &data_dir,
+        status_callback,
+    )?);
+    #[cfg(mobile)]
+    let sidecar = {
+        let node = app
+            .state::<Arc<crate::android_node::AndroidNode<tauri::Wry>>>()
+            .inner()
+            .clone();
+        Arc::new(SidecarManager::with_android_node(
+            node,
+            identity.clone(),
+            &data_dir,
+            status_callback,
+        )?)
+    };
     let downloads = Arc::new(DownloadManager::new(
         data_dir.join("downloads"),
         identity.clone(),
@@ -223,11 +258,16 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
     Ok(())
 }
 
+#[cfg(desktop)]
 const DESKTOP_INITIAL_WIDTH: f64 = 1180.0;
+#[cfg(desktop)]
 const DESKTOP_INITIAL_HEIGHT: f64 = 780.0;
+#[cfg(desktop)]
 const DESKTOP_MIN_WIDTH: f64 = 360.0;
+#[cfg(desktop)]
 const DESKTOP_MIN_HEIGHT: f64 = 600.0;
 
+#[cfg(desktop)]
 fn window_background_color(theme: Option<tauri::Theme>) -> tauri::window::Color {
     match theme {
         Some(tauri::Theme::Light) => tauri::window::Color(0xf7, 0xf8, 0xfa, 0xff),
@@ -235,6 +275,7 @@ fn window_background_color(theme: Option<tauri::Theme>) -> tauri::window::Color 
     }
 }
 
+#[cfg(desktop)]
 fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title(format!(
@@ -258,6 +299,19 @@ fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
     Ok(())
 }
 
+#[cfg(mobile)]
+fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .disable_drag_drop_handler()
+        .on_navigation(navigation_allowed)
+        .on_new_window(|_url, _features| NewWindowResponse::Deny)
+        .build()
+        .map(|_| ())
+        .map_err(|error| {
+            AppError::internal(format!("The main window could not be created. ({error})"))
+        })
+}
+
 fn navigation_allowed(url: &tauri::Url) -> bool {
     match url.scheme() {
         "tauri" => true,
@@ -272,6 +326,7 @@ fn navigation_allowed(url: &tauri::Url) -> bool {
     }
 }
 
+#[cfg(desktop)]
 fn handle_startup_failure(app: &mut tauri::App, error: &AppError) {
     app.dialog()
         .message(&error.message)
@@ -280,6 +335,12 @@ fn handle_startup_failure(app: &mut tauri::App, error: &AppError) {
     std::process::exit(1);
 }
 
+#[cfg(mobile)]
+fn handle_startup_failure(_app: &mut tauri::App, error: &AppError) {
+    eprintln!("Hermes Ygg could not start: {}", error.message);
+}
+
+#[cfg(desktop)]
 fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
     if let RunEvent::ExitRequested { api, .. } = event {
         let (coordinator, sidecar) = {
@@ -300,6 +361,51 @@ fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
             handle.exit(0);
         });
     }
+}
+
+#[cfg(mobile)]
+fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
+    enum Lifecycle {
+        Suspend,
+        Resume,
+    }
+
+    let lifecycle = match event {
+        RunEvent::WindowEvent {
+            event: tauri::WindowEvent::Suspended,
+            ..
+        } => Lifecycle::Suspend,
+        RunEvent::WindowEvent {
+            event: tauri::WindowEvent::Resumed,
+            ..
+        } => Lifecycle::Resume,
+        _ => return,
+    };
+
+    let Some(state) = app_handle.try_state::<AppState>() else {
+        return;
+    };
+    let coordinator = Arc::clone(&state.coordinator);
+    let sidecar = Arc::clone(&state.sidecar);
+
+    static LIFECYCLE_LOCK: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> =
+        std::sync::OnceLock::new();
+    let lock = Arc::clone(LIFECYCLE_LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))));
+
+    tauri::async_runtime::spawn(async move {
+        let _guard = lock.lock().await;
+        match lifecycle {
+            Lifecycle::Suspend => {
+                // Cancel any in-flight prompt and stop the node; the
+                // ticket is kept so resume reconnects as before.
+                coordinator.shutdown().await;
+                sidecar.suspend().await;
+            }
+            Lifecycle::Resume => {
+                let _ = sidecar.resume().await;
+            }
+        }
+    });
 }
 
 #[cfg(test)]

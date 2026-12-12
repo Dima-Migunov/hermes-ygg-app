@@ -1,0 +1,23 @@
+{
+  "version": "1.0.7",
+  "source": "https://github.com/yggdrasil-network/yggdrasil-go",
+  "release": "https://github.com/Dima-Migunov/hermes-ygg-channel/releases/download/yggstack-1.0.7",
+  "assets": {
+    "x86_64-unknown-linux-gnu": {
+      "file": "yggstack-linux-amd64-static",
+      "sha256": "148bcd928b70ad383e08081f341d7cb1e54d4c5dc444804b79d794a30d7c6555"
+    },
+    "aarch64-unknown-linux-gnu": {
+      "file": "yggstack-linux-arm64-static",
+      "sha256": "75513a28938a10cf77afa95f1f86d9f460cc9d3238ca0e37bbae142322f4b448"
+    },
+    "aarch64-apple-darwin": {
+      "file": "yggstack-darwin-arm64",
+      "sha256": "7d6a41ff251fc5544d32fa9e755ae86539f92cb9649b19aa5d30dbe682a9819d"
+    },
+    "x86_64-pc-windows-msvc": {
+      "file": "yggstack-windows-amd64.exe",
+      "sha256": "d8ce4603be03c91016880ea45eb2ece95087b6ff86695521a946c782679cd1c7"
+    }
+  }
+}
