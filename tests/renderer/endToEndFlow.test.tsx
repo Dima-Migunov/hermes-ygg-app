@@ -171,8 +171,12 @@ async function attach(element: HTMLElement, file: File): Promise<void> {
   await act(async () => {
     Object.defineProperty(input, 'files', { configurable: true, value: [file] })
     input.dispatchEvent(new Event('change', { bubbles: true }))
-    await new Promise((resolve) => setTimeout(resolve, 10))
   })
+  // FileReader resolves asynchronously; wait for the row instead of a fixed delay.
+  await vi.waitFor(
+    () => expect(element.querySelector('.pending-attachment-name')?.textContent).toBe(file.name),
+    { timeout: 5000 },
+  )
 }
 
 async function click(target: Element | null | undefined): Promise<void> {
