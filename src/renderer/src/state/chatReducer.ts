@@ -1,3 +1,4 @@
+import type { PendingAttachment } from '../attachments'
 import type {
   AppNotice,
   ClientConfig,
@@ -15,6 +16,8 @@ import type {
   StoredMessage,
   ToolCall,
 } from '@shared/protocol'
+import { workCounters } from '../workCounters'
+import { latestResponseMetadata } from '../threadMessages'
 
 export interface NoticeEntry extends AppNotice {
   id: string
@@ -56,6 +59,22 @@ export interface ChatState {
   modelPicker: ModelPickerState
   error: { code: ErrorCode; message: string } | null
   notices: NoticeEntry[]
+  /** Unsent draft and queued prompts of workspaces that are not mounted. */
+  composerPresence: Record<string, PreservedComposer>
+}
+
+/** A queued prompt survives a workspace release with its attachments intact. */
+export interface PreservedComposerDraft {
+  id: string
+  text: string
+  attachments: PendingAttachment[]
+}
+
+export interface PreservedComposer {
+  draft: string
+  /** Pending attachments of the unsent draft, restored with it. */
+  attachments: PendingAttachment[]
+  queued: PreservedComposerDraft[]
 }
 
 export const MAX_CACHED_TRANSCRIPTS = 4
@@ -85,6 +104,7 @@ export const initialChatState: ChatState = {
   modelPicker: CLOSED_MODEL_PICKER,
   error: null,
   notices: [],
+  composerPresence: {},
 }
 
 let noticeSequence = 0
@@ -174,6 +194,13 @@ export type ChatAction =
   | { type: 'error/dismiss' }
   | { type: 'notice/add'; notice: AppNotice }
   | { type: 'notice/dismiss'; id: string }
+  | {
+      type: 'composer/preserved'
+      sessionId: string
+      draft: string
+      attachments: PendingAttachment[]
+      queued: PreservedComposerDraft[]
+    }
   | { type: 'preview/sent'; sessionId: string; text: string }
   | { type: 'preview/prompt-event'; event: PromptEvent }
 
@@ -303,6 +330,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       for (const [id, catalog] of Object.entries(state.modelCatalogs)) {
         if (remaining.has(id)) modelCatalogs[id] = catalog
       }
+      const composerPresence: Record<string, PreservedComposer> = {}
+      for (const [id, entry] of Object.entries(state.composerPresence)) {
+        if (remaining.has(id)) composerPresence[id] = entry
+      }
       const modelCatalogUnsupported: Record<string, boolean> = {}
       for (const [id, unsupported] of Object.entries(state.modelCatalogUnsupported)) {
         if (remaining.has(id)) modelCatalogUnsupported[id] = unsupported
@@ -317,6 +348,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         transcripts: cached.transcripts,
         transcriptOrder: cached.transcriptOrder,
         sessionPreviews: cleaned,
+        composerPresence,
         modelCatalogs,
         modelCatalogUnsupported,
         modelPicker: pickerRemoved ? CLOSED_MODEL_PICKER : state.modelPicker,
@@ -419,9 +451,13 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         }
       }
 
-      const updated = messages.map((message, index) =>
-        index === existingIndex ? { ...message, content: message.content + content } : message,
-      )
+      // PERF-2: one copy and one index write instead of a callback per message.
+      const updated = messages.slice()
+      updated[existingIndex] = {
+        ...messages[existingIndex],
+        content: messages[existingIndex].content + content,
+      }
+      workCounters.deltaArraySteps += 1
       return {
         ...state,
         activeRequestId: action.requestId,
@@ -687,31 +723,16 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         return state
       }
       const error = { code: action.code, message: action.message }
-      const withFailedAssistant = finishGeneration(state, (message) => ({
-        ...message,
-        status: 'failed',
-        error,
-      }))
-
-      const messages = withFailedAssistant.transcripts[action.sessionId] ?? EMPTY_MESSAGES
-      const lastUserIndex = [...messages]
-        .map((message, index) => ({ message, index }))
-        .reverse()
-        .find((entry) => entry.message.role === 'user')?.index
-
-      const updated: StoredMessage[] =
-        lastUserIndex === undefined
-          ? messages
-          : messages.map((message, index) =>
-              index === lastUserIndex
-                ? { ...message, status: 'failed' as const, error }
-                : message,
-            )
-
+      // The failure belongs to the assistant message: the user message keeps its
+      // `complete` status and gains no error, so stored history never reports the
+      // user's own message as failed.
       return {
-        ...withFailedAssistant,
+        ...finishGeneration(state, (message) => ({
+          ...message,
+          status: 'failed',
+          error,
+        })),
         error,
-        transcripts: { ...withFailedAssistant.transcripts, [action.sessionId]: updated },
       }
     }
 
@@ -726,6 +747,33 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         notices: state.notices.filter((notice) => notice.id !== action.id),
       }
+
+    // A released workspace hands its draft and queue over, and a remounted one
+    // reads them back; nothing is lost when the retention limit releases it.
+    case 'composer/preserved': {
+      if (!state.sessions.some((session) => session.id === action.sessionId)) return state
+      if (
+        action.draft.length === 0 &&
+        action.attachments.length === 0 &&
+        action.queued.length === 0
+      ) {
+        if (!(action.sessionId in state.composerPresence)) return state
+        const { [action.sessionId]: _emptied, ...rest } = state.composerPresence
+        void _emptied
+        return { ...state, composerPresence: rest }
+      }
+      return {
+        ...state,
+        composerPresence: {
+          ...state.composerPresence,
+          [action.sessionId]: {
+            draft: action.draft,
+            attachments: action.attachments,
+            queued: action.queued,
+          },
+        },
+      }
+    }
 
     // Sidebar previews mirror the live prompt stream without touching the
     // cached transcripts the runtime consumes as history.
@@ -752,7 +800,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         case 'delta': {
           const buffer = state.inFlightPreviews[requestId] ?? ''
           const next = buffer + event.content
-          return withPreviews(
+          return withLivePreview(
             {
               ...state,
               inFlightPreviews: { ...state.inFlightPreviews, [requestId]: next },
@@ -767,7 +815,12 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           const { [requestId]: _routed, ...routes } = state.previewRequestSession
           void _finished
           void _routed
-          return { ...state, inFlightPreviews: inFlight, previewRequestSession: routes }
+          return {
+            ...state,
+            inFlightPreviews: inFlight,
+            previewRequestSession: routes,
+            sessionPreviews: sweepPreviews(state.sessionPreviews),
+          }
         }
         default:
           return state
@@ -780,12 +833,27 @@ function previewOfMessages(messages: StoredMessage[]): string {
   return messages.at(-1)?.content.replace(/\s+/g, ' ').trim() ?? ''
 }
 
-function withPreviews(state: ChatState, updates: Record<string, string>): ChatState {
-  const sessionPreviews: Record<string, string> = { ...state.sessionPreviews, ...updates }
-  for (const [id, preview] of Object.entries(sessionPreviews)) {
-    if (preview.length === 0) delete sessionPreviews[id]
+/// Drops previews that became empty. Only cold paths run this: doing it on
+/// every streamed delta re-scanned every session's preview per token.
+function sweepPreviews(previews: Record<string, string>): Record<string, string> {
+  let kept: Record<string, string> | null = null
+  for (const [id, preview] of Object.entries(previews)) {
+    workCounters.previewEntriesSwept += 1
+    if (preview.length === 0) {
+      kept ??= { ...previews }
+      delete kept[id]
+    }
   }
-  return { ...state, sessionPreviews }
+  return kept ?? previews
+}
+
+function withPreviews(state: ChatState, updates: Record<string, string>): ChatState {
+  return { ...state, sessionPreviews: sweepPreviews({ ...state.sessionPreviews, ...updates }) }
+}
+
+/// The hot path: one live preview changes, and no entry can become empty.
+function withLivePreview(state: ChatState, updates: Record<string, string>): ChatState {
+  return { ...state, sessionPreviews: { ...state.sessionPreviews, ...updates } }
 }
 
 function appendNotice(notices: NoticeEntry[], notice: AppNotice): NoticeEntry[] {
@@ -872,14 +940,7 @@ export function selectActiveMessages(state: ChatState): StoredMessage[] {
 }
 
 export function selectLatestResponseMetadata(state: ChatState): ResponseMetadata | undefined {
-  const messages = selectActiveMessages(state)
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (message.role === 'assistant' && message.status === 'complete' && message.metadata) {
-      return message.metadata
-    }
-  }
-  return undefined
+  return latestResponseMetadata(selectActiveMessages(state))
 }
 
 export function applyPromptEventToState(

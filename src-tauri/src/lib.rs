@@ -44,6 +44,53 @@ use crate::storage::atomic_file;
 use crate::storage::config::{config_path, ConfigStore};
 use crate::updater::UpdaterController;
 
+/// The frozen IPC command surface (`IpcApi`). `generate_handler!` takes bare
+/// identifiers, so it lists them itself; the registry test below compares that
+/// list against this one so adding or dropping a command is a deliberate edit
+/// here too.
+#[cfg(test)]
+#[rustfmt::skip]
+const COMMANDS: &[&str] = &[
+    "identity_get",
+    "config_get",
+    "config_save",
+    "connection_status",
+    "connection_connect",
+    "connection_disconnect",
+    "sessions_list",
+    "sessions_create",
+    "sessions_activate",
+    "sessions_get",
+    "sessions_get_active",
+    "prompt_history",
+    "sessions_rename",
+    "sessions_delete",
+    "prompt_send",
+    "prompt_respond",
+    "prompt_cancel",
+    "clipboard_write",
+    "attachment_supported",
+    "commands_catalog",
+    "models_catalog",
+    "model_select",
+    "attachment_read",
+    "clipboard_read_image",
+    "downloads_list",
+    "download_start",
+    "download_pause",
+    "download_resume",
+    "download_cancel",
+    "download_delete",
+    "download_open",
+    "download_save_as",
+    "download_preview",
+    "notices_get",
+    "updater_check",
+    "updater_install",
+    "updater_restart",
+    "updater_open_release_page",
+];
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -437,55 +484,17 @@ mod tests {
     #[test]
     fn registers_exactly_the_frozen_command_set() {
         let source = include_str!("lib.rs");
-        let registered = source
+        let mut registered: Vec<&str> = source
             .lines()
-            .filter(|line| line.trim_start().starts_with("commands::"))
-            .count();
-        assert_eq!(registered, 38);
-        for command in [
-            "identity_get",
-            "config_get",
-            "config_save",
-            "connection_status",
-            "connection_connect",
-            "connection_disconnect",
-            "sessions_list",
-            "sessions_create",
-            "sessions_activate",
-            "sessions_get",
-            "sessions_get_active",
-            "prompt_history",
-            "sessions_rename",
-            "sessions_delete",
-            "prompt_send",
-            "prompt_respond",
-            "prompt_cancel",
-            "clipboard_write",
-            "attachment_supported",
-            "commands_catalog",
-            "models_catalog",
-            "model_select",
-            "attachment_read",
-            "clipboard_read_image",
-            "downloads_list",
-            "download_start",
-            "download_pause",
-            "download_resume",
-            "download_cancel",
-            "download_delete",
-            "download_open",
-            "download_save_as",
-            "download_preview",
-            "notices_get",
-            "updater_check",
-            "updater_install",
-            "updater_restart",
-            "updater_open_release_page",
-        ] {
-            assert!(
-                source.contains(&format!("commands::{command}")),
-                "missing {command}"
-            );
-        }
+            .filter_map(|line| line.trim().strip_prefix("commands::"))
+            .map(|line| line.trim_end_matches(','))
+            .collect();
+        registered.sort_unstable();
+        let mut expected = COMMANDS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(
+            registered, expected,
+            "the handler list must match COMMANDS; update both together"
+        );
     }
 }

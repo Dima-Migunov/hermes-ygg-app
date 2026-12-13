@@ -10,12 +10,11 @@ import type {
 } from '@shared/protocol'
 import { buildAssistantContent } from './threadMessageContent'
 import {
+  createAttachmentLadder,
   isSafeAttachmentName,
-  isValidAttachmentCount,
   isValidAttachmentId,
   isValidAttachmentMime,
   isValidAttachmentSize,
-  isValidTotalAttachmentSize,
 } from './attachments'
 
 const convertedMessages = new WeakMap<ThreadMessageLike, StoredMessage>()
@@ -46,7 +45,7 @@ function storedFiles(value: unknown): StoredFileRef[] {
   for (const item of value) {
     if (!isRecord(item)) continue
     const { id, toolCallId, name, mime, size } = item
-    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id) || ids.has(id)) continue
+    if (typeof id !== 'string' || !isValidAttachmentId(id) || ids.has(id)) continue
     if (toolCallId !== undefined && typeof toolCallId !== 'string') continue
     if (typeof name !== 'string' || !isSafeAttachmentName(name)) continue
     if (typeof mime !== 'string' || !isValidAttachmentMime(mime)) continue
@@ -67,32 +66,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function storedAttachments(value: unknown): StoredAttachment[] {
+function storedAttachments(
+  value: unknown,
+  ladder: ReturnType<typeof createAttachmentLadder> = createAttachmentLadder(),
+): StoredAttachment[] {
   if (!Array.isArray(value)) return []
   const attachments: StoredAttachment[] = []
-  const ids = new Set<string>()
-  let total = 0
 
   for (const item of value) {
     if (!isRecord(item)) continue
     const { id, kind, name, mime, size } = item
-    if (typeof id !== 'string' || !isValidAttachmentId(id) || ids.has(id)) continue
+    if (typeof id !== 'string' || !isValidAttachmentId(id)) continue
     if (kind !== 'image' && kind !== 'file') continue
     if (typeof name !== 'string' || !isSafeAttachmentName(name)) continue
     if (typeof mime !== 'string' || !isValidAttachmentMime(mime)) continue
     if (typeof size !== 'number' || !Number.isSafeInteger(size) || !isValidAttachmentSize(size)) {
       continue
     }
-    const nextTotal = total + size
-    if (
-      !isValidAttachmentCount(attachments.length + 1) ||
-      !isValidTotalAttachmentSize(nextTotal)
-    ) {
-      continue
-    }
+    if (ladder.accept(id, size) !== null) continue
     attachments.push({ id, kind, name, mime, size })
-    ids.add(id)
-    total = nextTotal
   }
 
   return attachments
@@ -118,8 +110,7 @@ export function runtimeAttachmentPayloads(
 ): AttachmentPayload[] {
   if (message.role !== 'user' || typeof message.content === 'string') return []
   const attachments: AttachmentPayload[] = []
-  const ids = new Set<string>()
-  let total = 0
+  const ladder = createAttachmentLadder()
 
   for (const part of message.content) {
     let attachment: AttachmentPayload | undefined
@@ -173,17 +164,9 @@ export function runtimeAttachmentPayloads(
       }
     }
 
-    if (!attachment || ids.has(attachment.id)) continue
-    const nextTotal = total + attachment.size
-    if (
-      !isValidAttachmentCount(attachments.length + 1) ||
-      !isValidTotalAttachmentSize(nextTotal)
-    ) {
-      continue
-    }
+    if (!attachment) continue
+    if (ladder.accept(attachment.id, attachment.size) !== null) continue
     attachments.push(attachment)
-    ids.add(attachment.id)
-    total = nextTotal
   }
 
   return attachments
@@ -201,24 +184,12 @@ function runtimeAttachments(message: ThreadMessageLike): StoredAttachment[] {
 
 function attachmentsForMessage(message: ThreadMessageLike): StoredAttachment[] {
   if (message.role !== 'user') return []
-  const attachments = storedAttachments(message.metadata?.custom?.hermesAttachments)
-  const ids = new Set(attachments.map((attachment) => attachment.id))
-  let total = attachments.reduce((sum, attachment) => sum + attachment.size, 0)
-
+  const ladder = createAttachmentLadder()
+  const attachments = storedAttachments(message.metadata?.custom?.hermesAttachments, ladder)
   for (const attachment of runtimeAttachments(message)) {
-    if (ids.has(attachment.id)) continue
-    const nextTotal = total + attachment.size
-    if (
-      !isValidAttachmentCount(attachments.length + 1) ||
-      !isValidTotalAttachmentSize(nextTotal)
-    ) {
-      continue
-    }
+    if (ladder.accept(attachment.id, attachment.size) !== null) continue
     attachments.push(attachment)
-    ids.add(attachment.id)
-    total = nextTotal
   }
-
   return attachments
 }
 
@@ -344,6 +315,19 @@ function toolCall(part: Extract<ThreadMessageLike['content'], readonly unknown[]
       : { interactions: part.unstable_interactions }),
     ...(hermes?.uiState === undefined ? {} : { uiState: hermes.uiState }),
   }
+}
+
+/** Metadata of the newest completed assistant message (composer footer). */
+export function latestResponseMetadata(
+  messages: readonly StoredMessage[],
+): ResponseMetadata | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role === 'assistant' && message.status === 'complete' && message.metadata) {
+      return message.metadata
+    }
+  }
+  return undefined
 }
 
 export function fromThreadMessages(

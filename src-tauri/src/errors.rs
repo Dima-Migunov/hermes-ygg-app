@@ -96,6 +96,15 @@ impl fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
+/// The one wording for "no local Yggdrasil mapping is ready yet", shared by
+/// every command that needs the sidecar port.
+pub fn connection_not_ready() -> AppError {
+    AppError::new(
+        ErrorCode::ConnectionClosed,
+        "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
+    )
+}
+
 pub fn early_close_message() -> String {
     format!("The server closed the connection before sending a response. {ALLOWLIST_HINT}")
 }

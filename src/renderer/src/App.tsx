@@ -15,6 +15,9 @@ import { isMobileRuntime } from './runtime'
 import { useChatController } from './useChatController'
 import { useMediaQuery } from './useMediaQuery'
 import { useSidebarState } from './useSidebarState'
+import { useVisitedSessions } from './useVisitedSessions'
+import type { PreservedComposerDraft } from './state/chatReducer'
+import type { PendingAttachment } from './attachments'
 
 type ActiveView = 'chat' | 'settings'
 type FocusTarget = 'toggle' | 'composer' | 'settings'
@@ -33,25 +36,9 @@ export default function App() {
     deleteDownload,
     openDownload,
     saveDownloadAs,
+    preserveComposer,
   } = chat
-  const [visitedSessionIds, setVisitedSessionIds] = useState<string[]>([])
   const [workingSessionIds, setWorkingSessionIds] = useState<ReadonlySet<string>>(() => new Set())
-
-  useEffect(() => {
-    const sessionId = state.activeSessionId
-    if (!sessionId) return
-    setVisitedSessionIds((current) =>
-      current.includes(sessionId) ? current : [...current, sessionId],
-    )
-  }, [state.activeSessionId])
-
-  useEffect(() => {
-    const existing = new Set(state.sessions.map((session) => session.id))
-    setVisitedSessionIds((current) => {
-      const next = current.filter((id) => existing.has(id))
-      return next.length === current.length ? current : next
-    })
-  }, [state.sessions])
 
   const fileActions = useMemo<FileActions>(
     () => ({
@@ -111,15 +98,22 @@ export default function App() {
   const [focusRequest, setFocusRequest] = useState(0)
   const wasExpandedRef = useRef(sidebar.expanded)
 
-  const existingSessionIds = new Set(state.sessions.map((session) => session.id))
-  const workspaceIds = visitedSessionIds.filter((id) => existingSessionIds.has(id))
-  if (
-    state.activeSessionId &&
-    existingSessionIds.has(state.activeSessionId) &&
-    !workspaceIds.includes(state.activeSessionId)
-  ) {
-    workspaceIds.push(state.activeSessionId)
-  }
+  const handlePreserve = useCallback(
+    (
+      sessionId: string,
+      draft: string,
+      attachments: PendingAttachment[],
+      queued: PreservedComposerDraft[],
+    ) => {
+      preserveComposer(sessionId, draft, attachments, queued)
+    },
+    [preserveComposer],
+  )
+
+  const workspaceIds = useVisitedSessions(
+    state.activeSessionId,
+    state.sessions.map((session) => session.id),
+  )
 
   const requestFocus = useCallback((target: FocusTarget): void => {
     focusIntentRef.current = target
@@ -314,6 +308,12 @@ export default function App() {
             modelCatalog={state.modelCatalogs[sessionId]}
             modelUnsupported={state.modelCatalogUnsupported[sessionId]}
             onOpenModelPicker={chat.openModelPicker}
+            preservedDraft={state.composerPresence[sessionId]?.draft}
+            preservedAttachments={state.composerPresence[sessionId]?.attachments}
+            preservedQueue={state.composerPresence[sessionId]?.queued}
+            onPreserve={(draft, attachments, queued) =>
+              handlePreserve(sessionId, draft, attachments, queued)
+            }
           />
         ))}
 

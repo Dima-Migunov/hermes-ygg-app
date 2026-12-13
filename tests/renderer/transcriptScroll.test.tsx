@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StoredMessage } from '@shared/protocol'
 import { Transcript } from '@renderer/components/Transcript'
 import { useTranscriptScroll } from '@renderer/useTranscriptScroll'
+import { readWorkCounts, resetWorkCounts } from './workCounter'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -695,5 +696,25 @@ describe('jumping to a message', () => {
 
     expect(scrollToSpy).not.toHaveBeenCalled()
     expect(scroller!.scrollTop).toBe(284)
+  })
+})
+
+describe('transcript scroll length tracking', () => {
+  it('updates the length map in place instead of allocating one per change', () => {
+    resetWorkCounts()
+    const base = messages(50)
+    setMetrics(scroller ?? document.createElement('div'), 4000, 400, 0)
+    render({ messages: base })
+    const afterMount = readWorkCounts().lengthMapAllocations
+
+    let streamed = base
+    for (let delta = 0; delta < 20; delta += 1) {
+      streamed = [...streamed.slice(0, -1), message('message-49', `grown ${delta}`)]
+      render({ messages: streamed })
+    }
+
+    const counts = readWorkCounts()
+    console.log(`[work] lengthMapAllocations after mount: ${afterMount}, after 20 deltas: ${counts.lengthMapAllocations}`)
+    expect(counts.lengthMapAllocations).toBe(afterMount)
   })
 })

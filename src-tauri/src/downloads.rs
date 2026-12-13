@@ -21,6 +21,10 @@ use crate::protocol::FileRef;
 
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+/// Records kept for the run. Above this, dead records (deleted or cancelled)
+/// are dropped oldest first when a new offer arrives; live, failed and complete
+/// records are never evicted, so a download card never disappears on its own.
+pub const MAX_TRACKED_DOWNLOADS: usize = 200;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -94,6 +98,25 @@ struct Inner {
     tasks: HashMap<String, tauri::async_runtime::JoinHandle<()>>,
 }
 
+impl Inner {
+    /// Drops the oldest deleted/cancelled records until a new one fits.
+    fn evict_dead_records(&mut self) {
+        while self.records.len() >= MAX_TRACKED_DOWNLOADS {
+            let victim = self.order.iter().position(|id| {
+                self.records.get(id).is_some_and(|record| {
+                    matches!(
+                        record.status,
+                        DownloadStatus::Deleted | DownloadStatus::Cancelled
+                    )
+                })
+            });
+            let Some(index) = victim else { break };
+            let id = self.order.remove(index);
+            self.records.remove(&id);
+        }
+    }
+}
+
 pub struct DownloadManager {
     directory: PathBuf,
     identity: Identity,
@@ -139,12 +162,34 @@ impl DownloadManager {
     pub fn register_offer(self: &Arc<Self>, offer: FileRef) -> DownloadState {
         let mut inner = self.lock();
         if let Some(record) = inner.records.get_mut(&offer.id) {
-            if record.status == DownloadStatus::Offered {
-                record.path = stored_path(&self.directory, &offer);
-                record.offer = offer;
+            let busy = matches!(
+                record.status,
+                DownloadStatus::Downloading | DownloadStatus::Queued
+            );
+            if !busy {
+                let path = stored_path(&self.directory, &offer);
+                // A new offer for a known id (the server reused it) replaces a
+                // record nobody can complete, so the file is downloadable
+                // again; an identical repeat offer keeps the existing state.
+                let replaced = record.status != DownloadStatus::Offered && record.offer != offer;
+                if replaced {
+                    // The bytes on disk belong to the offer being replaced,
+                    // completed or partial, so they always go. Keeping them
+                    // would make the next attempt resume past the new size.
+                    let _ = std::fs::remove_file(&record.path);
+                    record.generation += 1;
+                    record.bytes = 0;
+                    record.error = None;
+                    record.status = DownloadStatus::Offered;
+                }
+                if replaced || record.status == DownloadStatus::Offered {
+                    record.path = path;
+                    record.offer = offer;
+                }
             }
             return Self::state_of(record);
         }
+        inner.evict_dead_records();
         let id = offer.id.clone();
         let path = stored_path(&self.directory, &offer);
         let record = Record {
@@ -171,6 +216,19 @@ impl DownloadManager {
             .filter_map(|id| inner.records.get(id))
             .map(Self::state_of)
             .collect()
+    }
+
+    /// Removes a rejected attempt's file only while that attempt still owns the
+    /// record: a superseded attempt must never delete a newer attempt's output.
+    fn discard_attempt(&self, id: &str, generation: u64, path: &Path) {
+        let owned = self
+            .lock()
+            .records
+            .get(id)
+            .is_some_and(|record| record.generation == generation && record.path == path);
+        if owned {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn set_state(
@@ -226,8 +284,30 @@ impl DownloadManager {
         let handle = tauri::async_runtime::spawn(async move {
             manager.run(id, offer, path, generation, local_port).await;
         });
-        self.lock().tasks.insert(file_id.to_owned(), handle);
+        self.track_task(file_id, handle);
         Ok(state)
+    }
+
+    /// Keeps the task handle for `pause`/`cancel`, but never retains a handle
+    /// for a transfer that already ended: `start` spawns before it inserts, so
+    /// a fast transfer could otherwise leave a finished handle for the run.
+    fn track_task(&self, file_id: &str, handle: tauri::async_runtime::JoinHandle<()>) {
+        let mut inner = self.lock();
+        if handle.inner().is_finished() {
+            return;
+        }
+        inner.tasks.insert(file_id.to_owned(), handle);
+        drop(inner);
+        // The transfer can end between the check above and the insert; its own
+        // removal then ran first, so the finished handle is still here.
+        let finished = self
+            .lock()
+            .tasks
+            .get(file_id)
+            .is_some_and(|handle| handle.inner().is_finished());
+        if finished {
+            self.lock().tasks.remove(file_id);
+        }
     }
 
     async fn run(
@@ -255,12 +335,19 @@ impl DownloadManager {
         let mut last_emit = Instant::now();
         let manager = Arc::clone(&self);
         let id_for_progress = id.clone();
+        let discard = {
+            let manager = Arc::clone(&self);
+            let id = id.clone();
+            let path = destination.clone();
+            move || manager.discard_attempt(&id, generation, &path)
+        };
         let result = crate::client::download_file_with_progress(
             local_port,
             &self.identity,
             &offer,
             &destination,
             None,
+            discard,
             move |bytes| {
                 if last_emit.elapsed() < PROGRESS_EMIT_INTERVAL {
                     return;
@@ -273,7 +360,6 @@ impl DownloadManager {
         )
         .await;
 
-        self.lock().tasks.remove(&id);
         match result {
             Ok(bytes) => {
                 self.set_state(&id, generation, |record| {
@@ -296,6 +382,8 @@ impl DownloadManager {
                 });
             }
         }
+        // Last, so `track_task`'s post-insert check sees a finished handle.
+        self.lock().tasks.remove(&id);
         drop(permit);
     }
 
@@ -422,6 +510,7 @@ mod tests {
     use crate::events::PromptEvent;
     use crate::protocol::ConnectionStatus;
     use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     struct NullEvents;
 
@@ -549,6 +638,391 @@ mod tests {
                 .filter(|status| **status == DownloadStatus::Queued)
                 .count(),
             1
+        );
+    }
+
+    /// BUG-3: an attempt that is superseded mid-transfer must not delete the
+    /// file the newer attempt completed.
+    #[tokio::test]
+    async fn a_superseded_attempt_cannot_remove_the_newer_file() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        const CONTENT: &[u8] = b"hello world";
+        const NONCE: &str = "abababababababababababababababababababababababababababababababab";
+
+        /// Answers the challenge and hello, returns the parsed file_get offset.
+        async fn open_transfer(stream: TcpStream) -> (tokio::net::tcp::OwnedWriteHalf, u64) {
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let _ = write
+                .write_all(
+                    format!("{{\"type\":\"challenge\",\"protocol\":1,\"nonce\":\"{NONCE}\"}}\n")
+                        .as_bytes(),
+                )
+                .await;
+            let mut hello = String::new();
+            reader.read_line(&mut hello).await.expect("hello");
+            let _ = write
+                .write_all(
+                    b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"file-transfer\"]}\n",
+                )
+                .await;
+            let mut request = String::new();
+            reader.read_line(&mut request).await.expect("file_get");
+            let parsed: serde_json::Value =
+                serde_json::from_str(request.trim()).expect("file_get json");
+            (write, parsed["offset"].as_u64().unwrap_or(0))
+        }
+
+        fn chunk(offset: u64, data: &[u8], eof: bool) -> String {
+            use base64::engine::general_purpose::STANDARD;
+            use base64::Engine;
+            format!(
+                "{{\"type\":\"file_data\",\"file_id\":\"a\",\"offset\":{offset},\"data\":\"{}\",\"eof\":{eof}}}\n",
+                STANDARD.encode(data)
+            )
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server_release = Arc::clone(&release);
+        tokio::spawn(async move {
+            // Attempt A: a partial chunk, then (after the newer attempt
+            // completed) one chunk past the offered size.
+            let (mut a_write, _) = open_transfer(listener.accept().await.expect("a").0).await;
+            let _ = a_write
+                .write_all(chunk(0, &CONTENT[..5], false).as_bytes())
+                .await;
+
+            // Attempt B: the rest of the file, from the partial length.
+            let (mut b_write, offset) = open_transfer(listener.accept().await.expect("b").0).await;
+            let _ = b_write
+                .write_all(chunk(offset, &CONTENT[offset as usize..], true).as_bytes())
+                .await;
+
+            server_release.notified().await;
+            let _ = a_write
+                .write_all(chunk(5, &[b'!'; 10], true).as_bytes())
+                .await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = manager(dir.path());
+        manager.register_offer(offer("a"));
+        let path = stored_path(dir.path(), &offer("a"));
+        // The first attempt owns generation 1 and is not tracked in `tasks`,
+        // which is exactly the state the old code left when a transfer ended
+        // before its handle was stored.
+        manager
+            .set_state("a", 0, |record| record.generation = 1)
+            .expect("generation");
+        let stale = {
+            let manager = Arc::clone(&manager);
+            let destination = path.clone();
+            tokio::spawn(async move {
+                manager
+                    .run("a".to_owned(), offer("a"), destination, 1, port)
+                    .await;
+            })
+        };
+        // Wait until the stale attempt has written its partial bytes.
+        for _ in 0..200 {
+            if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Supersede it and let a newer attempt complete the file.
+        manager.pause("a").expect("pause");
+        manager.start("a", port).expect("start");
+        let mut completed = false;
+        for _ in 0..200 {
+            if manager
+                .list()
+                .iter()
+                .any(|state| state.id == "a" && state.status == DownloadStatus::Complete)
+            {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(completed, "the newer attempt must complete");
+
+        // Now let the stale attempt see excess data.
+        release.notify_one();
+        stale.await.expect("stale attempt");
+
+        assert_eq!(
+            std::fs::read(&path).expect("the newer file must survive"),
+            CONTENT
+        );
+        let state = manager
+            .list()
+            .into_iter()
+            .find(|state| state.id == "a")
+            .expect("record");
+        assert_eq!(state.status, DownloadStatus::Complete);
+        assert_eq!(state.bytes, CONTENT.len() as u64);
+    }
+
+    /// Baseline/after measurement for MEM-2 (design D10). Run with
+    /// `cargo test --features stub -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, run explicitly"]
+    fn measures_the_record_set_after_500_offers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = manager(dir.path());
+        for index in 0..500 {
+            manager.register_offer(offer(&format!("file-{index}")));
+        }
+        // Mock completion: mark every offer complete without a transfer.
+        for index in 0..500 {
+            manager
+                .set_state(&format!("file-{index}"), 0, |record| {
+                    record.status = DownloadStatus::Complete;
+                })
+                .expect("complete");
+        }
+        let len = manager.lock().records.len();
+        println!("[measure downloads] records={len}");
+        assert_eq!(len, 500);
+    }
+
+    #[test]
+    fn the_record_set_stays_capped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = manager(dir.path());
+        for index in 0..MAX_TRACKED_DOWNLOADS + 50 {
+            let id = format!("file-{index}");
+            manager.register_offer(offer(&id));
+            manager.delete(&id).expect("delete");
+            assert!(manager.lock().records.len() <= MAX_TRACKED_DOWNLOADS);
+        }
+
+        // A new offer still fits and keeps the newest record.
+        manager.register_offer(offer("newest"));
+        assert!(manager.lock().records.len() <= MAX_TRACKED_DOWNLOADS);
+        assert_eq!(
+            manager.list().last().map(|state| state.id.as_str()),
+            Some("newest")
+        );
+        let (ordered, tracked) = {
+            let inner = manager.lock();
+            (inner.order.len(), inner.records.len())
+        };
+        assert_eq!(ordered, tracked);
+    }
+
+    #[test]
+    fn a_new_offer_replaces_a_completed_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = manager(dir.path());
+        manager.register_offer(offer("a"));
+        manager
+            .set_state("a", 0, |record| {
+                record.status = DownloadStatus::Complete;
+                record.bytes = 11;
+            })
+            .expect("complete");
+        std::fs::write(stored_path(dir.path(), &offer("a")), b"hello world").expect("bytes");
+
+        // The same offer again must not reset a finished download.
+        assert_eq!(
+            manager.register_offer(offer("a")).status,
+            DownloadStatus::Complete
+        );
+
+        // A new file under the same id must replace the stale record...
+        let mut replacement = offer("a");
+        replacement.name = "second.txt".to_owned();
+        replacement.size = 12;
+        let state = manager.register_offer(replacement);
+        assert_eq!(state.status, DownloadStatus::Offered);
+        assert_eq!(state.size, 12);
+        assert_eq!(state.bytes, 0);
+        assert_eq!(state.name, "second.txt");
+
+        // ...and the download can start again instead of no-oping on Complete.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        assert_eq!(
+            manager.start("a", port).expect("start").status,
+            DownloadStatus::Queued
+        );
+        manager.stop("a", DownloadStatus::Paused).expect("stop");
+    }
+
+    #[tokio::test]
+    async fn a_finished_handle_is_not_retained() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = manager(dir.path());
+        manager.register_offer(offer("a"));
+
+        // A transfer that ended before `start` could store its handle (MEM-3).
+        let finished = tauri::async_runtime::spawn(async {});
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        manager.track_task("b", finished);
+        assert!(!manager.lock().tasks.contains_key("b"));
+
+        // A live handle is kept so pause can still abort it.
+        let live = tauri::async_runtime::spawn(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        manager.track_task("a", live);
+        assert!(manager.lock().tasks.contains_key("a"));
+        manager.pause("a").expect("pause");
+        assert!(manager.lock().tasks.is_empty());
+    }
+
+    /// Answers one challenge/hello/file_get and returns the writer plus the
+    /// requested offset, for tests that script a real transfer.
+    async fn open_file_transfer(
+        stream: tokio::net::TcpStream,
+    ) -> (tokio::net::tcp::OwnedWriteHalf, u64) {
+        let (read, mut write) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(read);
+        let _ = write
+            .write_all(
+                b"{\"type\":\"challenge\",\"protocol\":1,\"nonce\":\"abababababababababababababababababababababababababababababababab\"}\n",
+            )
+            .await;
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+        let _ = write
+            .write_all(b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"file-transfer\"]}\n")
+            .await;
+        let mut request = String::new();
+        reader.read_line(&mut request).await.expect("file_get");
+        let parsed: serde_json::Value =
+            serde_json::from_str(request.trim()).expect("file_get json");
+        (write, parsed["offset"].as_u64().unwrap_or(0))
+    }
+
+    fn file_chunk(id: &str, offset: u64, data: &[u8], eof: bool) -> String {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        format!(
+            "{{\"type\":\"file_data\",\"file_id\":\"{id}\",\"offset\":{offset},\"data\":\"{}\",\"eof\":{eof}}}\n",
+            STANDARD.encode(data)
+        )
+    }
+
+    /// BUG-6 follow-up: re-offering the same id under the same name with a
+    /// smaller size must not leave the bigger previous file on disk, or the
+    /// resume offset lands past the new size and the download fails forever.
+    #[tokio::test]
+    async fn a_reoffer_with_the_same_name_and_a_smaller_size_downloads_again() {
+        const FIRST: &[u8] = b"hello world";
+        const SECOND: &[u8] = b"hey";
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            for body in [FIRST, SECOND] {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let (mut write, offset) = open_file_transfer(stream).await;
+                let _ = write
+                    .write_all(file_chunk("a", offset, &body[offset as usize..], true).as_bytes())
+                    .await;
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = manager(dir.path());
+        let path = stored_path(dir.path(), &offer("a"));
+        manager.register_offer(offer("a"));
+
+        manager.start("a", port).expect("first start");
+        for _ in 0..200 {
+            if manager.list()[0].status == DownloadStatus::Complete {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read(&path).expect("first file"), FIRST);
+
+        // The server reuses the id and name for a shorter file.
+        manager.register_offer(FileRef {
+            size: SECOND.len() as u64,
+            ..offer("a")
+        });
+        assert!(
+            !path.exists(),
+            "the replaced offer's bytes must not survive"
+        );
+
+        manager.start("a", port).expect("second start");
+        for _ in 0..200 {
+            if manager.list()[0].status == DownloadStatus::Complete {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            manager.list()[0].status,
+            DownloadStatus::Complete,
+            "the smaller re-offer must download again"
+        );
+        assert_eq!(std::fs::read(&path).expect("second file"), SECOND);
+    }
+
+    #[tokio::test]
+    async fn a_completed_transfer_leaves_no_task_handle() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read, mut write) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read);
+            let _ = write
+                .write_all(
+                    b"{\"type\":\"challenge\",\"protocol\":1,\"nonce\":\"abababababababababababababababababababababababababababababababab\"}\n",
+                )
+                .await;
+            let mut hello = String::new();
+            reader.read_line(&mut hello).await.expect("hello");
+            let _ = write
+                .write_all(
+                    b"{\"type\":\"hello\",\"protocol\":1,\"features\":[\"file-transfer\"]}\n",
+                )
+                .await;
+            let mut request = String::new();
+            reader.read_line(&mut request).await.expect("file_get");
+            let _ = write
+                .write_all(
+                    b"{\"type\":\"file_data\",\"file_id\":\"a\",\"offset\":0,\"data\":\"aGVsbG8gd29ybGQ=\",\"eof\":true}\n",
+                )
+                .await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = manager(dir.path());
+        manager.register_offer(offer("a"));
+        manager.start("a", port).expect("start");
+        for _ in 0..200 {
+            if manager.lock().tasks.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            manager.lock().tasks.is_empty(),
+            "no task handle may survive"
+        );
+        assert_eq!(
+            manager.list()[0].status,
+            DownloadStatus::Complete,
+            "the transfer must have completed"
         );
     }
 }

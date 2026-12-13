@@ -52,14 +52,7 @@ pub fn decode(payloads: Vec<AttachmentPayload>) -> Result<Vec<DecodedAttachment>
     let mut total = 0u64;
     let mut decoded = Vec::with_capacity(payloads.len());
     for payload in payloads {
-        if payload.id.is_empty()
-            || payload.id.len() > 64
-            || !payload
-                .id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            || !seen.insert(payload.id.clone())
-        {
+        if !crate::protocol::is_valid_id(&payload.id) || !seen.insert(payload.id.clone()) {
             return Err(AppError::configuration(
                 "Invalid attachment: the id is invalid or duplicated.",
             ));

@@ -12,11 +12,9 @@ use crate::downloads::DownloadManager;
 use crate::errors::{AppError, ErrorCode};
 use crate::events::{EventSink, PromptEvent};
 use crate::identity::Identity;
-use crate::protocol::{is_valid_session_id, ServerFrame};
+use crate::protocol::{is_valid_session_id, ServerFrame, PROMPT_TEXT_LIMIT};
 use crate::sessions::{SessionStore, StoredAttachment, StoredFileRef};
 use crate::sidecar::manager::SidecarManager;
-
-const PROMPT_TEXT_LIMIT: usize = 200_000;
 
 pub struct PromptCoordinator {
     identity: Identity,
@@ -87,10 +85,7 @@ impl PromptCoordinator {
 
         let Some(local_port) = self.sidecar.local_port().await else {
             finish();
-            return Err(AppError::new(
-                ErrorCode::ConnectionClosed,
-                "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
-            ));
+            return Err(crate::errors::connection_not_ready());
         };
 
         for attachment in &attachments {
@@ -352,10 +347,7 @@ impl PromptCoordinator {
         }
         let Some(local_port) = self.sidecar.local_port().await else {
             self.busy.store(false, Ordering::SeqCst);
-            return Err(AppError::new(
-                ErrorCode::ConnectionClosed,
-                "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
-            ));
+            return Err(crate::errors::connection_not_ready());
         };
 
         let text = format!("/model {model} --provider {provider}");

@@ -176,4 +176,19 @@ describe('Composer paste', () => {
     expect(pendingNames()).toEqual([])
     expect(container!.querySelector('[role="alert"]')).toBeNull()
   })
+
+  it('keeps a non-empty text clipboard as text and never reads an image', async () => {
+    // The image reader would answer, so only the text branch can explain the result.
+    const read = vi.fn(async () => ({ mime: 'image/png', data: 'AQID' }))
+    mount(read)
+    type('draft ')
+
+    const event = await paste({ text: 'draft words' })
+
+    expect(event.defaultPrevented).toBe(false)
+    expect(read).not.toHaveBeenCalled()
+    expect(pendingNames()).toEqual([])
+    expect(container!.querySelector('[role="alert"]')).toBeNull()
+    expect(textarea().value).toBe('draft ')
+  })
 })

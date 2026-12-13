@@ -7,13 +7,31 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::{AppError, ErrorCode};
-use crate::protocol::is_valid_session_id;
+use crate::protocol::{is_valid_id, is_valid_session_id};
 use crate::storage::atomic_file;
 
 pub const FALLBACK_TITLE: &str = "New chat";
 pub const TITLE_LIMIT: usize = 60;
 pub const PROMPT_HISTORY_LIMIT: usize = 100;
 pub const MAX_ATTACHMENT_BYTES: usize = crate::protocol::MAX_ATTACHMENT_BYTES as usize;
+
+/// Per-store persistence work, counted in tests only (design D10).
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WriteStats {
+    pub document_bytes: usize,
+    pub index_bytes: usize,
+    pub document_writes: usize,
+    pub index_writes: usize,
+}
+
+#[cfg(test)]
+impl WriteStats {
+    /// `atomic_file::write_private` fsyncs the file and its directory.
+    pub fn fsyncs(&self) -> usize {
+        2 * (self.document_writes + self.index_writes)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,6 +174,12 @@ struct Inner {
     documents: BTreeMap<String, SessionDocument>,
     active: Option<String>,
     warnings: Vec<String>,
+    /// Bytes of the last index written for this store, so an index that did not
+    /// change (a document write that leaves `updatedAt` alone) is not rewritten.
+    last_index: Option<Vec<u8>>,
+    /// Persistence work for this store; read only by the measurement test.
+    #[cfg(test)]
+    stats: WriteStats,
 }
 
 #[derive(Clone)]
@@ -171,6 +195,9 @@ impl SessionStore {
                 documents: BTreeMap::new(),
                 active: None,
                 warnings: Vec::new(),
+                last_index: None,
+                #[cfg(test)]
+                stats: WriteStats::default(),
             })),
         }
     }
@@ -237,7 +264,7 @@ impl SessionStore {
         }
         let recovered: Vec<String> = recovered;
         for id in &recovered {
-            persist(&inner, id)?;
+            persist(&mut inner, id)?;
         }
 
         if inner.documents.is_empty() {
@@ -245,7 +272,7 @@ impl SessionStore {
             let id = document.id.clone();
             inner.documents.insert(id.clone(), document);
             inner.active = Some(id.clone());
-            persist(&inner, &id)?;
+            persist(&mut inner, &id)?;
         } else if inner.active.is_none() {
             inner.active = newest_id(&inner.documents);
         }
@@ -260,7 +287,7 @@ impl SessionStore {
                     inner.active = saved.active_session_id.clone();
                 }
             }
-            Ok(None) => persist_index(&inner)?,
+            Ok(None) => persist_index(&mut inner)?,
             Err(()) => inner.warnings.push(
                 "The chat history index could not be read; it was left untouched.".to_owned(),
             ),
@@ -289,7 +316,7 @@ impl SessionStore {
         let summary = document.summary();
         inner.documents.insert(summary.id.clone(), document);
         inner.active = Some(summary.id.clone());
-        persist(&inner, &summary.id)?;
+        persist(&mut inner, &summary.id)?;
         Ok(summary)
     }
 
@@ -311,19 +338,22 @@ impl SessionStore {
         document.custom_title = true;
         document.updated_at = timestamp;
         let summary = document.summary();
-        persist(&inner, session_id)?;
+        persist(&mut inner, session_id)?;
         Ok(summary)
     }
 
     /// Deletes one session and returns the active session after removal.
+    ///
+    /// All-or-nothing: the filesystem goes first, so a removal failure leaves
+    /// memory and the index untouched; an index write that fails after the
+    /// in-memory map changed is rolled back before the error is returned.
     pub fn delete(&self, session_id: &str) -> Result<SessionSummary, AppError> {
         validate_id(session_id)?;
         let mut inner = self.lock();
-        if inner.documents.remove(session_id).is_none() {
+        if !inner.documents.contains_key(session_id) {
             return Err(AppError::not_found("That chat does not exist."));
         }
-        let attachments = attachments_path(&inner.directory, session_id);
-        let _ = std::fs::remove_dir_all(&attachments);
+
         let path = session_path(&inner.directory, session_id);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -335,17 +365,47 @@ impl SessionStore {
                 )))
             }
         }
+        let attachments = attachments_path(&inner.directory, session_id);
+        match std::fs::remove_dir_all(&attachments) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(AppError::internal(format!(
+                    "The chat history could not be deleted ({}).",
+                    error.kind()
+                )))
+            }
+        }
+
+        // Only now does the in-memory state change; `removed` keeps the
+        // document so a failed index write can put it back.
+        let previous_active = inner.active.clone();
+        let Some(removed) = inner.documents.remove(session_id) else {
+            return Err(AppError::not_found("That chat does not exist."));
+        };
         if inner.active.as_deref() == Some(session_id) {
             inner.active = newest_id(&inner.documents);
         }
-        if inner.documents.is_empty() {
+        let created = if inner.documents.is_empty() {
             let document = new_document();
             let id = document.id.clone();
             inner.documents.insert(id.clone(), document);
             inner.active = Some(id.clone());
-            persist(&inner, &id)?;
+            Some(id)
         } else {
-            persist_index(&inner)?;
+            None
+        };
+        let written = match &created {
+            Some(id) => persist(&mut inner, id),
+            None => persist_index(&mut inner),
+        };
+        if let Err(error) = written {
+            if let Some(id) = created {
+                inner.documents.remove(&id);
+            }
+            inner.documents.insert(session_id.to_owned(), removed);
+            inner.active = previous_active;
+            return Err(error);
         }
         inner
             .active
@@ -364,7 +424,7 @@ impl SessionStore {
             .map(SessionDocument::snapshot)
             .ok_or_else(|| AppError::not_found("That chat does not exist."))?;
         inner.active = Some(session_id.to_owned());
-        persist_index(&inner)?;
+        persist_index(&mut inner)?;
         Ok(snapshot)
     }
 
@@ -442,7 +502,7 @@ impl SessionStore {
         if is_first_user_message && !document.custom_title {
             document.title = derive_title(text);
         }
-        persist(&inner, session_id)?;
+        persist(&mut inner, session_id)?;
         Ok(message)
     }
 
@@ -469,7 +529,7 @@ impl SessionStore {
         };
         document.messages.push(message.clone());
         document.updated_at = timestamp;
-        persist(&inner, session_id)?;
+        persist(&mut inner, session_id)?;
         Ok(message)
     }
 
@@ -596,7 +656,7 @@ impl SessionStore {
             .ok_or_else(|| AppError::not_found("That message does not exist."))?;
         update(message);
         document.updated_at = now_iso();
-        persist(&inner, session_id)
+        persist(&mut inner, session_id)
     }
 
     pub fn complete_assistant(&self, session_id: &str, message_id: &str) -> Result<(), AppError> {
@@ -642,7 +702,7 @@ impl SessionStore {
             }
         }
         document.updated_at = now_iso();
-        persist(&inner, session_id)
+        persist(&mut inner, session_id)
     }
 
     pub fn interrupt_streaming(&self) {
@@ -665,7 +725,7 @@ impl SessionStore {
                         message.status = MessageStatus::Interrupted;
                     }
                 }
-                let _ = persist(&inner, &id);
+                let _ = persist(&mut inner, &id);
             }
         }
     }
@@ -693,7 +753,13 @@ impl SessionStore {
         message.status = status;
         message.error = error;
         document.updated_at = now_iso();
-        persist(&inner, session_id)
+        persist(&mut inner, session_id)
+    }
+
+    /// Persistence work performed by this store (measurement tests only).
+    #[cfg(test)]
+    fn write_stats(&self) -> WriteStats {
+        self.lock().stats
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -731,21 +797,40 @@ fn newest_id(documents: &BTreeMap<String, SessionDocument>) -> Option<String> {
         .map(|document| document.id.clone())
 }
 
-fn persist(inner: &Inner, session_id: &str) -> Result<(), AppError> {
+fn persist(inner: &mut Inner, session_id: &str) -> Result<(), AppError> {
     let Some(document) = inner.documents.get(session_id) else {
         return Ok(());
     };
-    let bytes = serde_json::to_vec_pretty(document)
+    let bytes = serde_json::to_vec(document)
         .map_err(|_| AppError::internal("The chat history could not be encoded."))?;
-    atomic_file::write_private(&session_path(&inner.directory, session_id), &bytes).map_err(
-        |error| {
-            AppError::internal(format!(
-                "The chat history could not be saved ({}).",
-                error.kind()
-            ))
-        },
-    )?;
+    #[cfg(test)]
+    {
+        inner.stats.document_bytes += bytes.len();
+        inner.stats.document_writes += 1;
+    }
+    let path = session_path(&inner.directory, session_id);
+    write_off_worker(path, bytes, "The chat history could not be saved")?;
     persist_index(inner)
+}
+
+/// Runs one fsync-backed write on the blocking pool instead of the caller's
+/// async worker, so a persistence write never stalls unrelated futures.
+/// `block_in_place` lets the runtime move the worker's remaining tasks away.
+fn write_off_worker(path: PathBuf, bytes: Vec<u8>, message: &'static str) -> Result<(), AppError> {
+    let failure =
+        |error: std::io::Error| AppError::internal(format!("{message} ({}).", error.kind()));
+    let write = move || atomic_file::write_private(&path, &bytes);
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            let joined =
+                tokio::task::block_in_place(|| handle.block_on(tokio::task::spawn_blocking(write)));
+            match joined {
+                Ok(result) => result.map_err(failure),
+                Err(_) => Err(AppError::internal(format!("{message}."))),
+            }
+        }
+        _ => write().map_err(failure),
+    }
 }
 
 pub fn attachments_path(directory: &Path, session_id: &str) -> PathBuf {
@@ -761,13 +846,7 @@ impl SessionStore {
         bytes: &[u8],
     ) -> Result<PathBuf, AppError> {
         validate_id(session_id)?;
-        if !attachment_id.is_empty()
-            && attachment_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            && attachment_id.len() <= 64
-        {
-        } else {
+        if !is_valid_id(attachment_id) {
             return Err(AppError::configuration("Invalid attachment id."));
         }
         if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
@@ -802,12 +881,7 @@ impl SessionStore {
         max_bytes: usize,
     ) -> Result<Vec<u8>, AppError> {
         validate_id(session_id)?;
-        if attachment_id.is_empty()
-            || attachment_id.len() > 64
-            || !attachment_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-        {
+        if !is_valid_id(attachment_id) {
             return Err(AppError::configuration("Invalid attachment id."));
         }
         let inner = self.lock();
@@ -827,7 +901,7 @@ impl SessionStore {
     }
 }
 
-fn persist_index(inner: &Inner) -> Result<(), AppError> {
+fn persist_index(inner: &mut Inner) -> Result<(), AppError> {
     let mut sessions: Vec<SessionSummary> = inner
         .documents
         .values()
@@ -839,14 +913,24 @@ fn persist_index(inner: &Inner) -> Result<(), AppError> {
         active_session_id: inner.active.clone(),
         sessions,
     };
-    let bytes = serde_json::to_vec_pretty(&index)
+    let bytes = serde_json::to_vec(&index)
         .map_err(|_| AppError::internal("The chat history index could not be encoded."))?;
-    atomic_file::write_private(&index_path(&inner.directory), &bytes).map_err(|error| {
-        AppError::internal(format!(
-            "The chat history index could not be saved ({}).",
-            error.kind()
-        ))
-    })
+    if inner.last_index.as_deref() == Some(bytes.as_slice()) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        inner.stats.index_bytes += bytes.len();
+        inner.stats.index_writes += 1;
+    }
+    let written = bytes.clone();
+    write_off_worker(
+        index_path(&inner.directory),
+        bytes,
+        "The chat history index could not be saved",
+    )?;
+    inner.last_index = Some(written);
+    Ok(())
 }
 
 fn load_index(directory: &Path) -> Result<Option<SessionIndex>, ()> {
@@ -1221,6 +1305,161 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_deletion_changes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        store
+            .append_user_message(&session.id, "keep me", &[])
+            .expect("append");
+
+        // A directory where the transcript file should be makes removal fail.
+        let path = session_path(dir.path(), &session.id);
+        std::fs::remove_file(&path).expect("clear");
+        std::fs::create_dir(&path).expect("obstacle");
+
+        assert!(store.delete(&session.id).is_err());
+        assert!(store.list().iter().any(|entry| entry.id == session.id));
+        let snapshot = store.get(&session.id).expect("still readable");
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].content, "keep me");
+        let index: SessionIndex =
+            serde_json::from_slice(&std::fs::read(index_path(dir.path())).expect("index"))
+                .expect("index json");
+        assert!(index.sessions.iter().any(|entry| entry.id == session.id));
+    }
+
+    #[test]
+    fn a_failed_deletion_is_retryable_and_leaves_no_stray_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        store
+            .append_user_message(&session.id, "keep me", &[])
+            .expect("append");
+        let path = session_path(dir.path(), &session.id);
+        std::fs::remove_file(&path).expect("clear");
+        std::fs::create_dir(&path).expect("obstacle");
+
+        assert!(store.delete(&session.id).is_err());
+        std::fs::remove_dir(&path).expect("clear the obstacle");
+        store.delete(&session.id).expect("retry");
+        assert!(!store.list().iter().any(|entry| entry.id == session.id));
+        assert!(!path.exists());
+        let strays: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "stray files: {strays:?}");
+    }
+
+    #[test]
+    fn loads_a_pretty_printed_legacy_document() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let document = serde_json::json!({
+            "id": "pretty",
+            "title": "Pretty chat",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-02T00:00:00.000Z",
+            "messages": [{
+                "id": "m1",
+                "role": "user",
+                "content": "spaced out",
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "status": "complete"
+            }]
+        });
+        atomic_file::write_private(
+            &session_path(dir.path(), "pretty"),
+            &serde_json::to_vec_pretty(&document).expect("pretty"),
+        )
+        .expect("write");
+
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        assert_eq!(
+            store.get("pretty").expect("legacy").messages[0].content,
+            "spaced out"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_index_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        store
+            .begin_assistant_message(&session.id)
+            .expect("assistant");
+
+        // A recovery write changes the document but not `updatedAt`, so the
+        // index bytes stay identical and the index must not be written again.
+        let before = store.write_stats().index_writes;
+        store.interrupt_streaming();
+        assert_eq!(store.write_stats().index_writes, before);
+
+        // A session-visible change still writes it, exactly once.
+        store.create().expect("create second");
+        assert_eq!(store.write_stats().index_writes, before + 1);
+    }
+
+    #[test]
+    fn concurrent_writers_keep_the_index_valid() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let first = store.create().expect("create").id;
+        let second = store.create().expect("create").id;
+
+        std::thread::scope(|scope| {
+            for id in [&first, &second] {
+                let store = store.clone();
+                scope.spawn(move || {
+                    for index in 0..25 {
+                        store
+                            .append_user_message(id, &format!("prompt {index}"), &[])
+                            .expect("append");
+                    }
+                });
+            }
+        });
+
+        let index: SessionIndex =
+            serde_json::from_slice(&std::fs::read(index_path(dir.path())).expect("index"))
+                .expect("valid index");
+        assert_eq!(index.sessions.len(), store.list().len());
+        assert_eq!(store.get(&first).expect("first").messages.len(), 25);
+        assert_eq!(store.get(&second).expect("second").messages.len(), 25);
+
+        let restarted = SessionStore::new(dir.path());
+        restarted.initialize().expect("reload");
+        assert_eq!(restarted.get(&first).expect("first").messages.len(), 25);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persists_from_a_multi_thread_runtime() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        store
+            .append_user_message(&session.id, "off worker", &[])
+            .expect("append");
+
+        let restarted = SessionStore::new(dir.path());
+        restarted.initialize().expect("reload");
+        assert_eq!(
+            restarted.get(&session.id).expect("snapshot").messages[0].content,
+            "off worker"
+        );
+    }
+
+    #[test]
     fn skips_a_corrupt_session_file_without_deleting_it() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = SessionStore::new(dir.path());
@@ -1234,5 +1473,45 @@ mod tests {
             .warnings()
             .iter()
             .any(|warning| warning.contains("saved chat")));
+    }
+
+    /// Measurement for PERF-5/HYG-2 (design D10). Run with
+    /// `cargo test --features stub -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, run explicitly"]
+    fn measures_persistence_work_for_200_tool_calls() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        let assistant = store
+            .begin_assistant_message(&session.id)
+            .expect("assistant");
+        store.append_delta(&session.id, &assistant.id, "collecting\n");
+
+        let before = store.write_stats();
+        for index in 0..200 {
+            store
+                .append_tool_call(
+                    &session.id,
+                    &assistant.id,
+                    serde_json::json!({
+                        "id": format!("call-{index}"),
+                        "name": "read_file",
+                        "arguments": {"path": "src-tauri/src/client.rs", "start": index},
+                    }),
+                )
+                .expect("tool call");
+        }
+        let stats = store.write_stats();
+        println!(
+            "[measure sessions] document_bytes={} index_bytes={} document_writes={} index_writes={} fsyncs={}",
+            stats.document_bytes - before.document_bytes,
+            stats.index_bytes - before.index_bytes,
+            stats.document_writes - before.document_writes,
+            stats.index_writes - before.index_writes,
+            stats.fsyncs() - before.fsyncs()
+        );
+        assert!(stats.document_bytes > before.document_bytes);
     }
 }

@@ -8,6 +8,9 @@ pub const MAX_FRAME_BYTES: usize = 65_536;
 pub const MAX_UI_FRAME_BYTES: usize = 262_144;
 pub const MAX_TOOL_FRAME_BYTES: usize = 16_384;
 pub const MAX_METADATA_BYTES: usize = 4_096;
+/// Maximum prompt length in characters, shared by the IPC command and the
+/// prompt coordinator.
+pub const PROMPT_TEXT_LIMIT: usize = 200_000;
 pub const SESSION_ID_CHARS: usize = 128;
 
 pub const MODELS_FEATURE: &str = "models";
@@ -718,13 +721,7 @@ pub fn parse_file_data_start(line: &str) -> Result<FileDataStart, AppError> {
     let file_id = response
         .get("file_id")
         .and_then(Value::as_str)
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= 64
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        })
+        .filter(|value| is_valid_id(value))
         .ok_or_else(invalid)?;
     let offset = response
         .get("offset")
@@ -873,12 +870,7 @@ pub fn validate_file_ref(frame: &Value) -> Option<FileRef> {
         return None;
     }
     let id = record.get("id")?.as_str()?;
-    if id.is_empty()
-        || id.chars().count() > 64
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    {
+    if !is_valid_id(id) {
         return None;
     }
     let name = record.get("name")?.as_str()?;
@@ -1020,14 +1012,7 @@ pub fn validate_attachments(attachments: &[Attachment]) -> Result<(), AppError> 
     let mut total = 0u64;
     let mut seen = std::collections::HashSet::new();
     for attachment in attachments {
-        if attachment.id.is_empty()
-            || attachment.id.len() > 64
-            || !attachment
-                .id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            || !seen.insert(&attachment.id)
-        {
+        if !is_valid_id(&attachment.id) || !seen.insert(&attachment.id) {
             return Err(AppError::configuration(
                 "Invalid or duplicate attachment id.",
             ));
@@ -1166,18 +1151,21 @@ pub fn serialize_delete_request(session_id: &str) -> Result<String, AppError> {
 }
 
 pub fn serialize_file_get(file_id: &str, offset: u64) -> Result<String, AppError> {
-    if file_id.is_empty()
-        || file_id.len() > 64
-        || !file_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    {
+    if !is_valid_id(file_id) {
         return Err(AppError::configuration("Invalid file id."));
     }
     Ok(format!(
         "{}\n",
         serde_json::json!({"type": "file_get", "file_id": file_id, "offset": offset})
     ))
+}
+
+/// Attachment and file ids: 1-64 ASCII alphanumerics, `_` or `-`.
+pub fn is_valid_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 pub fn is_valid_session_id(session_id: &str) -> bool {

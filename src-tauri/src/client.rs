@@ -5,6 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::errors::{early_close_message, map_io_error, AppError, ErrorCode};
 use crate::identity::Identity;
@@ -155,35 +156,8 @@ pub async fn run_exchange_full(
     }
     let prompt = crate::protocol::serialize_prompt_with_attachments(session_id, text, &metadata)?;
 
-    let stream = timeout_io(
-        timeouts.handshake,
-        TcpStream::connect(("127.0.0.1", local_port)),
-        "The Yggdrasil local connection timed out.",
-    )
-    .await?;
-    let (reader, mut writer) = stream.into_split();
-    let mut frames = FrameReader::new(reader);
-
-    let challenge_line = frames
-        .next(
-            timeouts.handshake,
-            "The server did not send a challenge in time.",
-        )
-        .await?;
-    let challenge = parse_challenge(&challenge_line)?;
-    let signature = identity.sign_hello(&challenge.nonce);
-    let hello = serialize_hello(identity.public_key(), &challenge.nonce, &signature);
-    write_line(&mut writer, &hello, timeouts.handshake).await?;
-
-    let hello_line = frames
-        .next(
-            timeouts.handshake,
-            "The server did not answer the hello in time.",
-        )
-        .await?;
-    let server_hello = parse_server_hello(&hello_line)?;
-    frames.set_line_limit(server_hello.capabilities().line_cap());
-    if !attachments.is_empty() && !server_hello.capabilities().attachments {
+    let (mut frames, mut writer, hello) = connect_and_hello(local_port, identity, timeouts).await?;
+    if !attachments.is_empty() && !hello.capabilities().attachments {
         return Err(AppError::protocol(
             "The server does not support attachments.",
         ));
@@ -228,16 +202,10 @@ pub async fn run_exchange_full(
         None => None,
     };
 
-    let deadline = tokio::time::Instant::now() + timeouts.turn;
+    let deadline = Instant::now() + timeouts.turn;
     let mut started = false;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(AppError::timeout(
-                "The turn timed out before the server finished the response.",
-            ));
-        }
-        let line = frames.next(remaining, "The turn timed out.").await?;
+        let line = frames.next(deadline, "The turn timed out.").await?;
         match parse_server_frame(&line)? {
             ServerFrame::Start {
                 session_id: received,
@@ -330,44 +298,17 @@ pub async fn fetch_models_with(
     }
     let request = serialize_models_request(session_id)?;
 
-    let stream = timeout_io(
-        timeouts.handshake,
-        TcpStream::connect(("127.0.0.1", local_port)),
-        "The Yggdrasil local connection timed out.",
-    )
-    .await?;
-    let (reader, mut writer) = stream.into_split();
-    let mut frames = FrameReader::new(reader);
-
-    let challenge_line = frames
-        .next(
-            timeouts.handshake,
-            "The server did not send a challenge in time.",
-        )
-        .await?;
-    let challenge = parse_challenge(&challenge_line)?;
-    let signature = identity.sign_hello(&challenge.nonce);
-    let hello = serialize_hello(identity.public_key(), &challenge.nonce, &signature);
-    write_line(&mut writer, &hello, timeouts.handshake).await?;
-
-    let hello_line = frames
-        .next(
-            timeouts.handshake,
-            "The server did not answer the hello in time.",
-        )
-        .await?;
-    let server_hello = parse_server_hello(&hello_line)?;
-    if !server_hello.supports_models() {
+    let (mut frames, mut writer, hello) = connect_and_hello(local_port, identity, timeouts).await?;
+    if !hello.supports_models() {
         return Err(AppError::protocol(
             "The server does not support model selection.",
         ));
     }
-    frames.set_line_limit(server_hello.capabilities().line_cap());
 
     write_line(&mut writer, &request, timeouts.handshake).await?;
     let catalog_line = frames
         .next(
-            timeouts.handshake,
+            Instant::now() + timeouts.handshake,
             "The server did not return a model catalog in time.",
         )
         .await?;
@@ -434,8 +375,11 @@ async fn connect_and_hello_timed(
     ),
     AppError,
 > {
-    let stream = timeout_io(
-        timeouts.handshake,
+    // One deadline for the whole connection attempt: a peer that drips bytes
+    // cannot renew it, so reaching a signed hello never takes over 30 seconds.
+    let deadline = Instant::now() + timeouts.handshake;
+    let stream = timeout_io_at(
+        deadline,
         TcpStream::connect(("127.0.0.1", local_port)),
         "The Yggdrasil local connection timed out.",
     )
@@ -443,21 +387,15 @@ async fn connect_and_hello_timed(
     let (reader, mut writer) = stream.into_split();
     let mut frames = FrameReader::new(reader);
     let challenge_line = frames
-        .next(
-            timeouts.handshake,
-            "The server did not send a challenge in time.",
-        )
+        .next(deadline, "The server did not send a challenge in time.")
         .await?;
     let challenge = parse_challenge(&challenge_line)?;
     let signature = identity.sign_hello(&challenge.nonce);
     let hello = serialize_hello(identity.public_key(), &challenge.nonce, &signature);
     let started = std::time::Instant::now();
-    write_line(&mut writer, &hello, timeouts.handshake).await?;
+    write_line(&mut writer, &hello, remaining(deadline)).await?;
     let hello_line = frames
-        .next(
-            timeouts.handshake,
-            "The server did not answer the hello in time.",
-        )
+        .next(deadline, "The server did not answer the hello in time.")
         .await?;
     let elapsed = started.elapsed();
     let server_hello = parse_server_hello(&hello_line)?;
@@ -495,7 +433,7 @@ pub async fn fetch_commands_with(
     write_line(&mut writer, &request, timeouts.handshake).await?;
     let line = frames
         .next(
-            timeouts.handshake,
+            Instant::now() + timeouts.handshake,
             "The server did not return a command catalog in time.",
         )
         .await?;
@@ -530,7 +468,7 @@ pub async fn delete_session_with(
     write_line(&mut writer, &request, timeouts.handshake).await?;
     let line = frames
         .next(
-            timeouts.handshake,
+            Instant::now() + timeouts.handshake,
             "The server did not answer the deletion request in time.",
         )
         .await?;
@@ -541,8 +479,10 @@ pub async fn delete_session_with(
 }
 
 /// Downloads one offered file on a dedicated connection, appending at `offset`.
-/// Returns the total bytes now on disk. A partial file is kept for a resume;
-/// data that exceeds the offer removes it.
+/// Returns the total bytes now on disk. A partial file is kept for a resume.
+///
+/// The transfer never removes `destination` itself: every rejected transfer
+/// calls `discard`, so the owner of the file decides whether its bytes may go.
 pub async fn download_file(
     local_port: u16,
     identity: &Identity,
@@ -550,7 +490,16 @@ pub async fn download_file(
     destination: &std::path::Path,
     offset: Option<u64>,
 ) -> Result<u64, AppError> {
-    download_file_with_progress(local_port, identity, offer, destination, offset, |_| {}).await
+    download_file_with_progress(
+        local_port,
+        identity,
+        offer,
+        destination,
+        offset,
+        || {},
+        |_| {},
+    )
+    .await
 }
 
 pub async fn download_file_with_progress(
@@ -559,6 +508,7 @@ pub async fn download_file_with_progress(
     offer: &crate::protocol::FileRef,
     destination: &std::path::Path,
     offset: Option<u64>,
+    discard: impl FnOnce(),
     on_progress: impl FnMut(u64),
 ) -> Result<u64, AppError> {
     download_file_with_timeout(
@@ -568,6 +518,7 @@ pub async fn download_file_with_progress(
         destination,
         offset,
         DOWNLOAD_IDLE_TIMEOUT,
+        discard,
         on_progress,
     )
     .await
@@ -582,10 +533,18 @@ pub async fn download_file_with_timeout(
     destination: &std::path::Path,
     offset: Option<u64>,
     idle_timeout: Duration,
+    discard: impl FnOnce(),
     mut on_progress: impl FnMut(u64),
 ) -> Result<u64, AppError> {
     use sha2::Digest;
     use std::io::Write;
+
+    let mut discard_once = Some(discard);
+    let mut discard_partial = || {
+        if let Some(discard) = discard_once.take() {
+            discard();
+        }
+    };
 
     if offer.size == 0 || offer.size > crate::protocol::MAX_FILE_OFFER_BYTES {
         return Err(AppError::configuration("Invalid file offer."));
@@ -626,10 +585,10 @@ pub async fn download_file_with_timeout(
         download_binary_payload(
             &mut frames,
             &mut file,
-            destination,
             offer,
             start,
             idle_timeout,
+            &mut discard_partial,
             &mut on_progress,
         )
         .await?;
@@ -637,7 +596,7 @@ pub async fn download_file_with_timeout(
     } else {
         loop {
             let line = frames
-                .next(idle_timeout, "The file transfer stalled.")
+                .next_idle(idle_timeout, "The file transfer stalled.")
                 .await?;
             if let Some(message) = line_response_error(&line)? {
                 return Err(AppError::new(
@@ -661,7 +620,7 @@ pub async fn download_file_with_timeout(
                 .ok_or_else(|| AppError::protocol("The file size overflowed."))?;
             if next > offer.size {
                 drop(file);
-                let _ = std::fs::remove_file(destination);
+                discard_partial();
                 return Err(AppError::protocol(
                     "The server sent more data than the file offer declared.",
                 ));
@@ -699,7 +658,7 @@ pub async fn download_file_with_timeout(
         let digest = sha2::Digest::finalize(hasher);
         let digest_hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         if digest_hex != *expected {
-            let _ = std::fs::remove_file(destination);
+            discard_partial();
             return Err(AppError::protocol(
                 "The downloaded file failed its SHA-256 check.",
             ));
@@ -715,10 +674,10 @@ pub async fn download_file_with_timeout(
 async fn download_binary_payload<R: AsyncRead + Unpin>(
     frames: &mut FrameReader<R>,
     file: &mut std::fs::File,
-    destination: &std::path::Path,
     offer: &crate::protocol::FileRef,
     start: u64,
     idle_timeout: Duration,
+    discard: &mut impl FnMut(),
     on_progress: &mut impl FnMut(u64),
 ) -> Result<(), AppError> {
     use std::io::Write;
@@ -783,7 +742,7 @@ async fn download_binary_payload<R: AsyncRead + Unpin>(
     let mut position = start;
     let prefix = buffered.split_off(newline + 1);
     if prefix.len() as u64 > header.remaining {
-        let _ = std::fs::remove_file(destination);
+        discard();
         return Err(AppError::protocol(
             "The server sent more data than the file offer declared.",
         ));
@@ -855,6 +814,24 @@ async fn timeout_io<T>(
     }
 }
 
+/// Time left before an absolute deadline, never negative.
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+/// Runs an I/O future under the remaining part of an absolute deadline.
+async fn timeout_io_at<T>(
+    deadline: Instant,
+    future: impl std::future::Future<Output = std::io::Result<T>>,
+    message: &str,
+) -> Result<T, AppError> {
+    let left = remaining(deadline);
+    if left.is_zero() {
+        return Err(AppError::timeout(message));
+    }
+    timeout_io(left, future, message).await
+}
+
 struct ControlTask(tokio::task::JoinHandle<()>);
 
 impl Drop for ControlTask {
@@ -896,7 +873,25 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         buffered
     }
 
-    async fn next(&mut self, timeout: Duration, message: &str) -> Result<String, AppError> {
+    /// Reads one frame, failing once the absolute `deadline` has passed. The
+    /// wait is recomputed on every socket read, so a peer that drips bytes
+    /// cannot renew it.
+    async fn next(&mut self, deadline: Instant, message: &str) -> Result<String, AppError> {
+        self.next_with(message, || deadline).await
+    }
+
+    /// Reads one frame, renewing the `idle` wait on every socket read. The
+    /// download path needs this: `file-downloads` bounds each read by the idle
+    /// timeout and expects a slow but steady peer to keep the transfer alive.
+    async fn next_idle(&mut self, idle: Duration, message: &str) -> Result<String, AppError> {
+        self.next_with(message, || Instant::now() + idle).await
+    }
+
+    async fn next_with(
+        &mut self,
+        message: &str,
+        mut deadline_for_read: impl FnMut() -> Instant,
+    ) -> Result<String, AppError> {
         if let Some(line) = self.queue.pop_front() {
             return Ok(line);
         }
@@ -909,7 +904,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
         let mut buffer = [0u8; 8192];
         loop {
-            let read = tokio::time::timeout(timeout, self.reader.read(&mut buffer))
+            let left = remaining(deadline_for_read());
+            if left.is_zero() {
+                return Err(AppError::timeout(message));
+            }
+            let read = tokio::time::timeout(left, self.reader.read(&mut buffer))
                 .await
                 .map_err(|_| AppError::timeout(message))?
                 .map_err(|error| map_io_error(&error))?;
@@ -936,8 +935,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::rtt_millis;
+    use super::{rtt_millis, FrameReader};
+    use crate::errors::ErrorCode;
     use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::Instant;
 
     #[test]
     fn handshake_rtt_never_truncates_to_zero() {
@@ -948,5 +950,55 @@ mod tests {
         assert_eq!(rtt_millis(Duration::from_micros(1_500)), 2);
         assert_eq!(rtt_millis(Duration::from_millis(42)), 42);
         assert_eq!(rtt_millis(Duration::from_micros(42_600)), 43);
+    }
+
+    /// BUG-1: a peer that drips bytes under the line cap used to renew the
+    /// per-read wait forever. With an absolute deadline the exchange fails at
+    /// the budget instead.
+    #[tokio::test]
+    async fn a_slow_drip_cannot_renew_the_deadline() {
+        let (mut peer, connection) = tokio::io::duplex(64);
+        let dripper = tokio::spawn(async move {
+            for _ in 0..1_000 {
+                if peer.write_all(b"a").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let mut frames = FrameReader::new(connection);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let error = frames
+            .next(deadline, "The handshake took too long.")
+            .await
+            .expect_err("the drip must not renew the deadline");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(error.message, "The handshake took too long.");
+        dripper.abort();
+    }
+
+    /// The download path keeps its per-read idle wait: bytes that keep
+    /// arriving inside the interval never time out.
+    #[tokio::test]
+    async fn an_idle_read_is_renewed_by_arriving_bytes() {
+        let (mut peer, connection) = tokio::io::duplex(64);
+        let dripper = tokio::spawn(async move {
+            for _ in 0..6 {
+                if peer.write_all(b"a").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = peer.write_all(b"\n").await;
+        });
+
+        let mut frames = FrameReader::new(connection);
+        let line = frames
+            .next_idle(Duration::from_millis(40), "The file transfer stalled.")
+            .await
+            .expect("steady bytes keep the transfer alive");
+        assert_eq!(line, "aaaaaa");
+        dripper.await.expect("dripper");
     }
 }

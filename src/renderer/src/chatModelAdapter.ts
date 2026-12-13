@@ -1,4 +1,8 @@
-import type { ChatModelRunOptions, ChatModelRunResult } from '@assistant-ui/react'
+import type {
+  ChatModelRunOptions,
+  ChatModelRunResult,
+  ThreadAssistantMessagePart,
+} from '@assistant-ui/react'
 import type { IpcApi } from '@shared/ipc'
 import type { AttachmentPayload, PromptEvent, StoredFileRef, ToolCall } from '@shared/protocol'
 import { buildAssistantContent } from './threadMessageContent'
@@ -21,7 +25,6 @@ export interface ChatModelAdapterHooks {
 
 export interface HermesChatModelAdapter extends StreamingChatModelAdapter {
   recordToolResult(toolCallId: string, result: unknown): void
-  clearToolResult(toolCallId: string): void
 }
 
 const WAITING_ON_UI = { type: 'requires-action', reason: 'interrupt' } as const
@@ -79,10 +82,6 @@ export function createChatModelAdapter(
       if (!call) return
       call.result = result
       refreshRun?.()
-    },
-    clearToolResult(toolCallId) {
-      const call = adapterCalls?.find((entry) => entry.id === toolCallId)
-      if (call) delete call.result
     },
     async *run(options: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void> {
       const { text, attachments } = promptContent(options)
@@ -213,6 +212,28 @@ export function createChatModelAdapter(
 
         let content = ''
         const toolCalls: ToolCall[] = []
+        // PERF-1: the built part array is memoized per run. A plain text delta
+        // only extends the trailing text part, so the whole array (and every
+        // tool call's stringified arguments) is not rebuilt per token.
+        let parts: ThreadAssistantMessagePart[] = []
+        let partsLength = -1
+        const rebuild = (): ThreadAssistantMessagePart[] => {
+          parts = buildAssistantContent(content, toolCalls, runId)
+          partsLength = content.length
+          return parts
+        }
+        const appendDelta = (delta: string): ThreadAssistantMessagePart[] => {
+          const last = parts.at(-1)
+          if (last === undefined || partsLength !== content.length - delta.length) {
+            return rebuild()
+          }
+          parts =
+            last.type === 'text'
+              ? [...parts.slice(0, -1), { type: 'text', text: last.text + delta }]
+              : [...parts, { type: 'text', text: delta }]
+          partsLength = content.length
+          return parts
+        }
         const files: StoredFileRef[] = []
         adapterCalls = toolCalls
         refreshRun = () => enqueue(REFRESH)
@@ -234,7 +255,7 @@ export function createChatModelAdapter(
             await cancelPromise
             if (cancelError) throw cancelError
             yield {
-              content: buildAssistantContent(content, toolCalls, runId),
+              content: rebuild(),
               status: { type: 'incomplete', reason: 'cancelled' },
               ...servedFilesMetadata(),
             }
@@ -243,17 +264,17 @@ export function createChatModelAdapter(
           if (event === REFRESH) {
             // The user answered a prompt; show it now, not after the server's next frame.
             waitingOnUi = false
-            yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING, ...servedFilesMetadata() }
+            yield { content: rebuild(), status: RUNNING, ...servedFilesMetadata() }
             continue
           }
           switch (event.type) {
             case 'start':
-              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING, ...servedFilesMetadata() }
+              yield { content: rebuild(), status: RUNNING, ...servedFilesMetadata() }
               break
             case 'delta':
               content += event.content
               yield {
-                content: buildAssistantContent(content, toolCalls, runId),
+                content: appendDelta(event.content),
                 status: waitingOnUi ? WAITING_ON_UI : RUNNING,
                 ...servedFilesMetadata(),
               }
@@ -274,7 +295,7 @@ export function createChatModelAdapter(
                   ...(event.display ? { display: event.display } : {}),
                 })
               }
-              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING, ...servedFilesMetadata() }
+              yield { content: rebuild(), status: RUNNING, ...servedFilesMetadata() }
               break
             case 'file_ref':
               if (!files.some((file) => file.id === event.id)) {
@@ -287,7 +308,7 @@ export function createChatModelAdapter(
                 })
               }
               yield {
-                content: buildAssistantContent(content, toolCalls, runId),
+                content: rebuild(),
                 status: RUNNING,
                 ...servedFilesMetadata(),
               }
@@ -296,7 +317,7 @@ export function createChatModelAdapter(
               hooks.onToolWait?.(event)
               waitingOnUi = true
               yield {
-                content: buildAssistantContent(content, toolCalls, runId),
+                content: rebuild(),
                 status: WAITING_ON_UI,
                 ...servedFilesMetadata(),
               }
@@ -306,7 +327,7 @@ export function createChatModelAdapter(
               const call = toolCalls.find((entry) => entry.id === event.toolCallId)
               if (call && event.result !== undefined) call.result = event.result
               waitingOnUi = false
-              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING, ...servedFilesMetadata() }
+              yield { content: rebuild(), status: RUNNING, ...servedFilesMetadata() }
               break
             }
             case 'done': {
@@ -315,7 +336,7 @@ export function createChatModelAdapter(
                 ...(files.length > 0 ? { hermesFiles: [...files] } : {}),
               } as RunMetadata['custom']
               yield {
-                content: buildAssistantContent(content, toolCalls, runId),
+                content: rebuild(),
                 status: { type: 'complete', reason: 'stop' },
                 ...(Object.keys(custom as object).length > 0
                   ? { metadata: { custom } }
@@ -325,7 +346,7 @@ export function createChatModelAdapter(
             }
             case 'cancelled':
               yield {
-                content: buildAssistantContent(content, toolCalls, runId),
+                content: rebuild(),
                 status: { type: 'incomplete', reason: 'cancelled' },
                 ...servedFilesMetadata(),
               }

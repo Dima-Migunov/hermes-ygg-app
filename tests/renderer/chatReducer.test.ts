@@ -725,7 +725,7 @@ describe('chatReducer completion without an assistant message', () => {
 })
 
 describe('chatReducer terminal failures', () => {
-  it('marks the user and assistant messages failed, then re-enables prompting', () => {
+  it('marks only the assistant message failed and re-enables prompting', () => {
     let state = bootstrapped()
     state = sent(state)
     state = started(state)
@@ -744,12 +744,14 @@ describe('chatReducer terminal failures', () => {
     })
 
     const [user, assistant] = selectActiveMessages(state)
-    expect(user).toMatchObject({
-      role: 'user',
+    // The chat-ui delta: the failure is recorded on the assistant message only.
+    expect(user).toMatchObject({ role: 'user', status: 'complete' })
+    expect(user?.error).toBeUndefined()
+    expect(assistant).toMatchObject({
+      role: 'assistant',
       status: 'failed',
       error: { code: 'server', message: 'server exploded' },
     })
-    expect(assistant).toMatchObject({ role: 'assistant', status: 'failed' })
     expect(state.error).toEqual({ code: 'server', message: 'server exploded' })
     expect(state.generating).toBe(false)
 
@@ -969,6 +971,39 @@ describe('chatReducer session previews', () => {
         size: 4096,
       },
     ])
+  })
+
+  it('drops a preserved composer entry when its session is deleted', () => {
+    let state = chatReducer(bootstrapped(), {
+      type: 'composer/preserved',
+      sessionId: 'session-a',
+      draft: 'unsent',
+      attachments: [],
+      queued: [],
+    })
+    expect(state.composerPresence['session-a']?.draft).toBe('unsent')
+
+    state = chatReducer(state, {
+      type: 'session/deleted',
+      result: {
+        sessions: [sessionB],
+        activeSession: { session: sessionB, messages: [] },
+        agentSessionDeleted: true,
+      },
+    })
+    expect(state.composerPresence).toEqual({})
+    expect('session-a' in state.composerPresence).toBe(false)
+  })
+
+  it('ignores a preserved composer entry for a session that does not exist', () => {
+    const state = chatReducer(bootstrapped(), {
+      type: 'composer/preserved',
+      sessionId: 'ghost',
+      draft: 'late release',
+      attachments: [],
+      queued: [],
+    })
+    expect(state.composerPresence).toEqual({})
   })
 
   it('clears previews for sessions removed by a delete', () => {

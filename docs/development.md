@@ -8,13 +8,29 @@ and a checkout.
 ```bash
 docker build -t hermes-ygg-builder container
 mkdir -p .cache/home .cache/cargo .cache/target
-docker run --rm -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" \
+docker run --rm --cpus=6 -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" \
   -e HOME=/work/.cache/home -e CARGO_HOME=/work/.cache/cargo \
   -e CARGO_TARGET_DIR=/work/.cache/target \
   hermes-ygg-builder npm ci
 ```
 
-Add the same `docker run` arguments to every command below.
+Add the same `docker run` arguments to every command below. `--cpus=6` is not
+optional: without it the container sees every host core and a full suite can
+drive the CPU to 100 °C.
+
+The exact invocation this repository is developed and tested with:
+
+```bash
+docker run --rm --cpus=6 \
+  -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" \
+  -e HOME=/work/.cache/home \
+  -e CARGO_HOME=/work/.cache/cargo \
+  -e CARGO_TARGET_DIR=/work/.cache/target \
+  hermes-ygg-builder <command>
+```
+
+Substitute `<command>` with one row of the table below, for example
+`npm run typecheck`. Run one suite at a time; never two containers at once.
 
 ## Commands
 

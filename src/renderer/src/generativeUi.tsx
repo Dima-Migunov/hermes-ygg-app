@@ -7,17 +7,13 @@ import {
   type ComponentType,
   type ReactNode,
 } from 'react'
-import ReactMarkdown, { type Options as MarkdownOptions } from 'react-markdown'
-import rehypeHighlight from 'rehype-highlight'
-import rehypeSanitize from 'rehype-sanitize'
-import remarkBreaks from 'remark-breaks'
-import remarkGfm from 'remark-gfm'
 import {
   JSONGenerativeUI,
   createActionRegistry,
   type GenerativeUILibrary,
 } from '@assistant-ui/generative-ui/react'
 import { generativeSchemaLibrary } from './generativeRegistry'
+import { Markdown } from './markdown'
 import type { ToolDefinition } from '@assistant-ui/react'
 
 const LazySpecTool = lazy(() => import('./spec/SpecTool'))
@@ -25,21 +21,16 @@ const LazySpecTool = lazy(() => import('./spec/SpecTool'))
 /** Tool call ids whose controls can still reach the active request. */
 export const GenerativeUiAvailabilityContext = createContext<ReadonlySet<string> | null>(null)
 
-const REMARK_PLUGINS: MarkdownOptions['remarkPlugins'] = [remarkGfm, remarkBreaks]
-const REHYPE_PLUGINS: MarkdownOptions['rehypePlugins'] = [rehypeSanitize, rehypeHighlight]
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function SanitizedMarkdown({ value }: { value?: unknown; children?: ReactNode }) {
+function SanitizedMarkdown({ value }: { value?: unknown }) {
   if (typeof value !== 'string') return null
+  // The generative-UI Markdown keeps its default components (no code-block or
+  // table wrappers) but shares the plugin list and the `.markdown` wrapper.
   return (
-    <div className="markdown" data-aui="markdown">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
-        {value}
-      </ReactMarkdown>
-    </div>
+    <Markdown text={value} attributes={{ 'data-aui': 'markdown' }} plain />
   )
 }
 

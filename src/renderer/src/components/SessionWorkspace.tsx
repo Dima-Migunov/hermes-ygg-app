@@ -16,7 +16,7 @@ import { bridge } from '../bridge'
 import { createChatModelAdapter } from '../chatModelAdapter'
 import { createGenerativeToolkit } from '../generativeUi'
 import { isCancelKey } from '../composer'
-import { fromThreadMessages, toThreadMessages } from '../threadMessages'
+import { fromThreadMessages, latestResponseMetadata, toThreadMessages } from '../threadMessages'
 import { Composer } from './Composer'
 import { PromptQueue, type QueuedDraft } from './PromptQueue'
 import { Transcript } from './Transcript'
@@ -36,6 +36,16 @@ interface SessionWorkspaceProps {
   modelCatalog?: ModelCatalog
   modelUnsupported?: boolean
   onOpenModelPicker?: (sessionId: string) => void
+  /** Draft, its pending attachments and the queue preserved on release. */
+  preservedDraft?: string
+  preservedAttachments?: PendingAttachment[]
+  preservedQueue?: QueuedDraft[]
+  /** Called on release so the draft, its attachments and the queue survive. */
+  onPreserve?: (
+    draft: string,
+    attachments: PendingAttachment[],
+    queued: QueuedDraft[],
+  ) => void
 }
 
 export const MAX_QUEUED_DRAFTS = 8
@@ -88,6 +98,10 @@ export function SessionWorkspace({
   modelCatalog,
   modelUnsupported,
   onOpenModelPicker,
+  preservedDraft,
+  preservedAttachments,
+  preservedQueue,
+  onPreserve,
 }: SessionWorkspaceProps) {
   const pendingUiRef = useRef(new Map<string, { requestId: string; runId: string }>())
   const [pendingUiIds, setPendingUiIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -158,8 +172,8 @@ export function SessionWorkspace({
   const threadState = useSyncExternalStore(runtime.thread.subscribe, runtime.thread.getState)
   const messages = useMemo(() => fromThreadMessages(threadState.messages), [threadState.messages])
   const generating = threadState.isRunning
-  const [queued, setQueued] = useState<QueuedDraft[]>([])
-  const queuedRef = useRef<QueuedDraft[]>([])
+  const [queued, setQueued] = useState<QueuedDraft[]>(() => preservedQueue ?? [])
+  const queuedRef = useRef<QueuedDraft[]>(preservedQueue ?? [])
   const updateQueued = useCallback(
     (updater: (current: QueuedDraft[]) => QueuedDraft[]) => {
       const next = updater(queuedRef.current)
@@ -169,15 +183,26 @@ export function SessionWorkspace({
     [],
   )
 
-  const latestMetadata = useMemo(() => {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index]
-      if (message?.role === 'assistant' && message.status === 'complete' && message.metadata) {
-        return message.metadata
-      }
-    }
-    return undefined
-  }, [messages])
+  // The release path reads these refs in its cleanup, so they always hold the
+  // newest draft and queue without re-registering the effect.
+  const draftRef = useRef(preservedDraft ?? '')
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>(preservedAttachments ?? [])
+  const preserveRef = useRef(onPreserve)
+  preserveRef.current = onPreserve
+  useEffect(
+    () => () => {
+      preserveRef.current?.(draftRef.current, pendingAttachmentsRef.current, queuedRef.current)
+    },
+    [],
+  )
+  const handleDraftChange = useCallback((text: string): void => {
+    draftRef.current = text
+  }, [])
+  const handleAttachmentsChange = useCallback((next: PendingAttachment[]): void => {
+    pendingAttachmentsRef.current = next
+  }, [])
+
+  const latestMetadata = useMemo(() => latestResponseMetadata(messages), [messages])
 
   const failedMessage = useMemo(
     () => [...messages].reverse().find((message) => message.status === 'failed'),
@@ -258,8 +283,15 @@ export function SessionWorkspace({
   )
 
   const drainedIdRef = useRef<string | null>(null)
+  // A queue restored from a released workspace waits for the next run that
+  // finishes here, so the user sees the restored prompts instead of losing
+  // them to an immediate start.
+  const sawRunRef = useRef(false)
   useEffect(() => {
-    if (generating || queued.length === 0) return
+    if (generating) sawRunRef.current = true
+  }, [generating])
+  useEffect(() => {
+    if (generating || queued.length === 0 || !sawRunRef.current) return
     if (runtime.thread.getState().isRunning) return
     const next = queued[0]
     if (!next || drainedIdRef.current === next.id) return
@@ -346,6 +378,10 @@ export function SessionWorkspace({
           inputId={active ? 'composer-input' : `composer-input-${sessionId}`}
           draftFill={draftFill}
           promptHistory={bridge.promptHistory}
+          initialDraft={preservedDraft}
+          onDraftChange={handleDraftChange}
+          initialAttachments={preservedAttachments}
+          onAttachmentsChange={handleAttachmentsChange}
         />
       </div>
     </AssistantRuntimeProvider>

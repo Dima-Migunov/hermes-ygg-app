@@ -16,12 +16,12 @@ import type {
   UpdaterState,
 } from '@shared/protocol'
 import {
-  isValidAttachmentCount,
-  isValidAttachmentSize,
-  isValidTotalAttachmentSize,
-  isValidAttachmentId,
+  createAttachmentLadder,
   isSafeAttachmentName,
+  isValidAttachmentCount,
+  isValidAttachmentId,
   isValidAttachmentMime,
+  isValidAttachmentSize,
 } from './attachments'
 
 const EVENTS = {
@@ -90,18 +90,16 @@ function requireAttachments(value: unknown): AttachmentPayload[] {
     throw new TypeError('prompt.attachments exceeds the attachment count limit.')
   }
 
-  const ids = new Set<string>()
-  let totalSize = 0
+  const ladder = createAttachmentLadder()
   return value.map((entry, index): AttachmentPayload => {
     if (!isRecord(entry)) {
       throw new TypeError(`prompt.attachments[${index}] must be an object.`)
     }
 
     const id = requireNonEmptyString(entry.id, `prompt.attachments[${index}].id`)
-    if (!isValidAttachmentId(id) || ids.has(id)) {
+    if (!isValidAttachmentId(id)) {
       throw new TypeError(`prompt.attachments[${index}].id is invalid or duplicated.`)
     }
-    ids.add(id)
 
     const kind = entry.kind
     if (kind !== 'image' && kind !== 'file') {
@@ -128,8 +126,14 @@ function requireAttachments(value: unknown): AttachmentPayload[] {
     }
 
     const data = requireString(entry.data, `prompt.attachments[${index}].data`)
-    totalSize += size
-    if (!isValidTotalAttachmentSize(totalSize)) {
+    const rejection = ladder.accept(id, size)
+    if (rejection === 'duplicate') {
+      throw new TypeError(`prompt.attachments[${index}].id is invalid or duplicated.`)
+    }
+    if (rejection === 'count') {
+      throw new TypeError('prompt.attachments exceeds the attachment count limit.')
+    }
+    if (rejection === 'total') {
       throw new TypeError('prompt.attachments exceeds the total size limit.')
     }
 
@@ -152,7 +156,7 @@ const DOWNLOAD_STATUSES = new Set([
 
 function requireFileId(value: unknown, name: string): string {
   const id = requireNonEmptyString(value, name)
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+  if (!isValidAttachmentId(id)) {
     throw new TypeError(`${name} is invalid.`)
   }
   return id

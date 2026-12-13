@@ -10,11 +10,6 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
-import ReactMarkdown, { type Options as MarkdownOptions } from 'react-markdown'
-import rehypeHighlight from 'rehype-highlight'
-import rehypeSanitize from 'rehype-sanitize'
-import remarkBreaks from 'remark-breaks'
-import remarkGfm from 'remark-gfm'
 import type {
   DownloadState,
   StoredAttachment,
@@ -43,6 +38,8 @@ import {
   downloadPercent,
   previewMime,
   servedFileCaption,
+  EMPTY_DOWNLOADS,
+  EMPTY_PENDING_UI_IDS,
   type DownloadMap,
   type FileActions,
 } from '../fileDownloads'
@@ -59,6 +56,8 @@ import {
 } from '../toolCalls'
 import { GenerativeUiAvailabilityContext } from '../generativeUi'
 import { buildAssistantContent } from '../threadMessageContent'
+import { attachmentPreviewCache, downloadPreviewCache } from '../previewCache'
+import { Markdown } from '../markdown'
 import { toAssistantStatus } from '../threadMessages'
 import { CopyButton } from './CopyButton'
 import { Button } from '@/components/ui/button'
@@ -76,19 +75,6 @@ interface MessageItemProps {
   onCopy: (text: string) => Promise<void>
 }
 
-const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
-const EMPTY_DOWNLOADS: DownloadMap = {}
-
-const REMARK_PLUGINS: MarkdownOptions['remarkPlugins'] = [remarkGfm, remarkBreaks]
-const REHYPE_PLUGINS: MarkdownOptions['rehypePlugins'] = [rehypeSanitize, rehypeHighlight]
-const MARKDOWN_COMPONENTS: MarkdownOptions['components'] = {
-  pre: ({ children }) => <pre className="markdown-code-block">{children}</pre>,
-  table: ({ children }) => (
-    <div className="markdown-table-wrap">
-      <table>{children}</table>
-    </div>
-  ),
-}
 
 const TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
   hour: '2-digit',
@@ -243,73 +229,6 @@ function ToolProgressLine({ call, text, open, onOpen, onClose }: ToolProgressLin
       ) : null}
     </div>
   )
-}
-
-const PREVIEW_CACHE_BYTES = 32 * 1024 * 1024
-
-class BoundedPreviewCache {
-  private entries = new Map<string, string>()
-  private bytes = 0
-
-  get size(): number {
-    return this.entries.size
-  }
-
-  get(key: string): string | undefined {
-    const value = this.entries.get(key)
-    if (value === undefined) return undefined
-    // Refresh recency so the oldest entry is the one evicted.
-    this.entries.delete(key)
-    this.entries.set(key, value)
-    return value
-  }
-
-  set(key: string, value: string): void {
-    if (value.length > PREVIEW_CACHE_BYTES) return
-    const existing = this.entries.get(key)
-    if (existing !== undefined) {
-      this.bytes -= existing.length
-      this.entries.delete(key)
-    }
-    this.entries.set(key, value)
-    this.bytes += value.length
-    while (this.bytes > PREVIEW_CACHE_BYTES) {
-      const oldest = this.entries.entries().next().value
-      if (!oldest) break
-      this.entries.delete(oldest[0])
-      this.bytes -= oldest[1].length
-    }
-  }
-
-  delete(key: string): void {
-    const existing = this.entries.get(key)
-    if (existing === undefined) return
-    this.entries.delete(key)
-    this.bytes -= existing.length
-  }
-
-  clear(prefix?: string): void {
-    if (prefix === undefined) {
-      this.entries.clear()
-      this.bytes = 0
-      return
-    }
-    for (const key of [...this.entries.keys()]) {
-      if (key.startsWith(prefix)) this.delete(key)
-    }
-  }
-}
-
-export const attachmentPreviewCache = new BoundedPreviewCache()
-export const downloadPreviewCache = new BoundedPreviewCache()
-
-export function clearAttachmentPreviewCache(sessionId?: string): void {
-  attachmentPreviewCache.clear(sessionId ? `${sessionId}:` : undefined)
-}
-
-export function clearDownloadPreviewCache(fileId?: string): void {
-  if (fileId) downloadPreviewCache.delete(fileId)
-  else downloadPreviewCache.clear()
 }
 
 function AttachmentPreview({
@@ -672,17 +591,7 @@ function ServedFiles({
 }
 
 function MarkdownView({ text }: { text: string }) {
-  return (
-    <div className="markdown">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {text}
-      </ReactMarkdown>
-    </div>
-  )
+  return <Markdown text={text} />
 }
 
 interface ToolLineContextValue {

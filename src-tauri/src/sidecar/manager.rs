@@ -25,9 +25,22 @@ enum NodeBackend {
     Android(Arc<crate::android_node::AndroidNode<tauri::Wry>>),
 }
 
+fn current_status(inner: &Inner) -> ConnectionStatus {
+    if let Some(rtt_ms) = inner.rtt_ms {
+        ConnectionStatus::connected_with_rtt(rtt_ms)
+    } else if inner.local_port.is_some() {
+        ConnectionStatus::connected()
+    } else {
+        ConnectionStatus::disconnected()
+    }
+}
+
 struct Inner {
     child: Option<Child>,
     local_port: Option<u16>,
+    /// Incremented by every `start`, so a slow attempt can tell that a newer
+    /// one replaced it while it was waiting.
+    attempt: u64,
     ticket: Option<Ticket>,
     backoff: Duration,
     rtt_ms: Option<u64>,
@@ -91,6 +104,7 @@ impl SidecarManager {
             inner: Mutex::new(Inner {
                 child: None,
                 local_port: None,
+                attempt: 0,
                 ticket: None,
                 backoff: Duration::from_millis(500),
                 rtt_ms: None,
@@ -130,13 +144,7 @@ impl SidecarManager {
 
     pub async fn status(&self) -> ConnectionStatus {
         let inner = self.inner.lock().await;
-        if let Some(rtt_ms) = inner.rtt_ms {
-            ConnectionStatus::connected_with_rtt(rtt_ms)
-        } else if inner.local_port.is_some() {
-            ConnectionStatus::connected()
-        } else {
-            ConnectionStatus::disconnected()
-        }
+        current_status(&inner)
     }
 
     pub async fn local_port(&self) -> Option<u16> {
@@ -199,57 +207,73 @@ impl SidecarManager {
         }
         self.emit(ConnectionStatus::connecting());
 
-        let mut inner = self.inner.lock().await;
-        stop_child(&mut inner).await;
-        inner.local_port = None;
-        inner.ticket = ticket.clone();
+        // The lock is released before waiting: `status()` and `local_port()`
+        // must answer during a connect attempt instead of blocking for it.
+        let (local_port, attempt) = {
+            let mut inner = self.inner.lock().await;
+            stop_child(&mut inner).await;
+            inner.local_port = None;
+            inner.attempt += 1;
+            let attempt = inner.attempt;
+            inner.ticket = ticket.clone();
 
-        config::write_config(&self.conf_path, self.identity.key_hex(), &self.peers)?;
+            config::write_config(&self.conf_path, self.identity.key_hex(), &self.peers)?;
 
-        let local_port = match &ticket {
-            Some(_) => Some(select_local_port()?),
-            None => None,
-        };
-        inner.local_port = local_port;
+            let local_port = match &ticket {
+                Some(_) => Some(select_local_port()?),
+                None => None,
+            };
+            inner.local_port = local_port;
 
-        match &self.backend {
-            NodeBackend::Process(binary) => {
-                let args = sidecar_args(&self.conf_path, ticket.as_ref(), local_port);
-                let child = Command::new(binary)
-                    .args(&args)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|error| {
-                        AppError::sidecar(format!(
-                            "yggstack could not be started ({}).",
-                            error.kind()
-                        ))
-                    })?;
-                if let Some(pid) = child.id() {
-                    let _ = std::fs::write(&self.pid_path, pid.to_string());
+            match &self.backend {
+                NodeBackend::Process(binary) => {
+                    let args = sidecar_args(&self.conf_path, ticket.as_ref(), local_port);
+                    let child = Command::new(binary)
+                        .args(&args)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|error| {
+                            AppError::sidecar(format!(
+                                "yggstack could not be started ({}).",
+                                error.kind()
+                            ))
+                        })?;
+                    if let Some(pid) = child.id() {
+                        let _ = std::fs::write(&self.pid_path, pid.to_string());
+                    }
+                    inner.child = Some(child);
                 }
-                inner.child = Some(child);
+                #[cfg(target_os = "android")]
+                NodeBackend::Android(node) => {
+                    let mapping = match (&ticket, local_port) {
+                        (Some(ticket), Some(port)) => ticket.local_mapping(port),
+                        _ => String::new(),
+                    };
+                    let peers = self.peers.join("\n");
+                    node.start(self.identity.key_hex(), &peers, &mapping)
+                        .await?;
+                }
             }
-            #[cfg(target_os = "android")]
-            NodeBackend::Android(node) => {
-                let mapping = match (&ticket, local_port) {
-                    (Some(ticket), Some(port)) => ticket.local_mapping(port),
-                    _ => String::new(),
-                };
-                let peers = self.peers.join("\n");
-                node.start(self.identity.key_hex(), &peers, &mapping)
-                    .await?;
-            }
-        }
+            (local_port, attempt)
+        };
 
         if let Some(port) = local_port {
-            let ready = self.wait_until_ready(&mut inner, port).await;
+            let ready = self.wait_until_ready(port).await;
             if let Err(error) = ready {
-                stop_child(&mut inner).await;
-                inner.local_port = None;
+                {
+                    let mut inner = self.inner.lock().await;
+                    // A newer `start` replaced this attempt while it waited: its
+                    // child and port belong to it now, so this failure must not
+                    // stop them or report its own error.
+                    if inner.attempt != attempt || inner.local_port != Some(port) {
+                        return Ok(current_status(&inner));
+                    }
+                    stop_child(&mut inner).await;
+                    inner.local_port = None;
+                }
                 self.emit(ConnectionStatus::error(error.message.clone()));
                 return Err(error);
             }
@@ -263,6 +287,12 @@ impl SidecarManager {
                 },
             )
             .await;
+            let mut inner = self.inner.lock().await;
+            if inner.attempt != attempt || inner.local_port != Some(port) {
+                // A newer `start` replaced this attempt while it waited; that
+                // call owns the status, so this one reports the current state.
+                return Ok(current_status(&inner));
+            }
             let status = match probe {
                 Ok(info) => {
                     inner.rtt_ms = Some(info.rtt_ms);
@@ -277,6 +307,7 @@ impl SidecarManager {
                     ConnectionStatus::connected()
                 }
             };
+            drop(inner);
             self.emit(status.clone());
             return Ok(status);
         }
@@ -284,32 +315,49 @@ impl SidecarManager {
         // No ticket: keep the node running (it may join peers) but report
         // disconnected because there is no local mapping to connect to.
         tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut inner = self.inner.lock().await;
+        if inner.attempt != attempt {
+            // Another `start` took over during the start-up pause.
+            return Ok(current_status(&inner));
+        }
         if let Some(child) = inner.child.as_mut() {
             if let Ok(Some(code)) = child.try_wait() {
                 inner.child = None;
                 inner.rtt_ms = None;
                 inner.capabilities = crate::protocol::Capabilities::default();
                 inner.capabilities_probed = false;
+                drop(inner);
                 let error =
                     AppError::sidecar(format!("yggstack exited during startup (status {code})."));
                 self.emit(ConnectionStatus::error(error.message.clone()));
                 return Err(error);
             }
         }
+        drop(inner);
         self.emit(ConnectionStatus::disconnected());
         Ok(ConnectionStatus::disconnected())
     }
 
-    async fn wait_until_ready(&self, inner: &mut Inner, port: u16) -> Result<(), AppError> {
+    async fn wait_until_ready(&self, port: u16) -> Result<(), AppError> {
         let deadline = tokio::time::Instant::now() + self.ready_timeout;
         loop {
-            if let Some(child) = inner.child.as_mut() {
-                if let Ok(Some(code)) = child.try_wait() {
-                    inner.child = None;
-                    return Err(AppError::sidecar(format!(
-                        "yggstack exited during startup (status {code})."
-                    )));
+            let exited = {
+                let mut inner = self.inner.lock().await;
+                match inner.child.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(code)) => {
+                            inner.child = None;
+                            Some(code)
+                        }
+                        _ => None,
+                    },
+                    None => None,
                 }
+            };
+            if let Some(code) = exited {
+                return Err(AppError::sidecar(format!(
+                    "yggstack exited during startup (status {code})."
+                )));
             }
             if let Ok(Ok(_)) = tokio::time::timeout(
                 Duration::from_millis(250),
@@ -378,7 +426,7 @@ impl SidecarManager {
                 next_probe = tokio::time::Instant::now() + probe_backoff;
             }
 
-            let (exited, ticket, backoff) = {
+            let (exited, backoff) = {
                 let mut inner = self.inner.lock().await;
                 let exited = match inner.child.as_mut() {
                     Some(child) => matches!(child.try_wait(), Ok(Some(_))),
@@ -392,9 +440,9 @@ impl SidecarManager {
                     inner.capabilities_probed = false;
                     let backoff = inner.backoff;
                     inner.backoff = (inner.backoff * 2).min(self.backoff_max);
-                    (true, inner.ticket.clone(), backoff)
+                    (true, backoff)
                 } else {
-                    (false, None, Duration::ZERO)
+                    (false, Duration::ZERO)
                 }
             };
 
@@ -409,6 +457,25 @@ impl SidecarManager {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
+            // A saved ticket or a manual reconnect may have started a fresh
+            // child during the backoff. Restarting then would kill a healthy
+            // sidecar and resurrect a ticket older than the one saved now.
+            let ticket = {
+                let mut inner = self.inner.lock().await;
+                let dead = match inner.child.as_mut() {
+                    Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+                    None => true,
+                };
+                if !dead {
+                    // A newer start owns the child: the backoff base belongs to
+                    // the crash that never needed a restart, so reset it here.
+                    inner.backoff = self.backoff_initial;
+                    continue;
+                }
+                inner.child = None;
+                inner.local_port = None;
+                inner.ticket.clone()
+            };
             match self.start(ticket).await {
                 Ok(_) => {
                     let mut inner = self.inner.lock().await;

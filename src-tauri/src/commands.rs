@@ -10,7 +10,9 @@ use tauri_plugin_opener::OpenerExt;
 use crate::attachments::{self, AttachmentPayload};
 use crate::downloads::DownloadState;
 use crate::errors::AppError;
-use crate::protocol::{is_valid_session_id, AppNotice, ConnectionStatus, ModelCatalog};
+use crate::protocol::{
+    is_valid_id, is_valid_session_id, AppNotice, ConnectionStatus, ModelCatalog, PROMPT_TEXT_LIMIT,
+};
 use crate::sessions::{SessionSnapshot, SessionSummary};
 use crate::state::AppState;
 use crate::storage::config::ClientConfig;
@@ -18,7 +20,6 @@ use crate::ticket;
 use crate::updater::UpdaterState;
 
 const CONFIG_FIELD_LIMIT: usize = 4_096;
-const PROMPT_TEXT_LIMIT: usize = 200_000;
 const MODEL_ID_LIMIT: usize = 256;
 const MODEL_PROVIDER_LIMIT: usize = 128;
 const CLIPBOARD_TEXT_LIMIT: usize = 1_000_000;
@@ -266,12 +267,7 @@ fn parse_attachment_id(value: Value) -> Result<String, AppError> {
     let id = value
         .as_str()
         .ok_or_else(|| AppError::configuration("The attachment id must be a string."))?;
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    {
+    if !is_valid_id(id) {
         return Err(AppError::configuration("Invalid attachment id."));
     }
     Ok(id.to_owned())
@@ -279,12 +275,7 @@ fn parse_attachment_id(value: Value) -> Result<String, AppError> {
 
 fn parse_file_id(payload: DownloadTargetPayload) -> Result<String, AppError> {
     let id = payload.file_id;
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    {
+    if !is_valid_id(&id) {
         return Err(AppError::configuration("Invalid file id."));
     }
     Ok(id)
@@ -624,10 +615,7 @@ pub async fn commands_catalog(
     ensure_main_window(&window)?;
     let session_id = active_session_id(&state)?;
     let Some(port) = state.sidecar.local_port().await else {
-        return Err(AppError::new(
-            crate::errors::ErrorCode::ConnectionClosed,
-            "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
-        ));
+        return Err(crate::errors::connection_not_ready());
     };
     if let Some(catalog) = state.catalogs.commands(port) {
         return Ok(catalog.commands);
@@ -646,10 +634,7 @@ pub async fn models_catalog(
     ensure_main_window(&window)?;
     let session_id = parse_session_id(session_id)?;
     let Some(local_port) = state.sidecar.local_port().await else {
-        return Err(AppError::new(
-            crate::errors::ErrorCode::ConnectionClosed,
-            "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
-        ));
+        return Err(crate::errors::connection_not_ready());
     };
     if let Some(catalog) = state.catalogs.models(local_port, &session_id) {
         return Ok(catalog);
@@ -706,12 +691,10 @@ pub async fn clipboard_read_image(
     ensure_main_window(&window)?;
     let image = match state.app.clipboard().read_image() {
         Ok(image) => image,
-        Err(error)
-            if error.to_string()
-                == "The clipboard contents were not available in the requested format or the clipboard is empty." =>
-        {
-            return Ok(None)
-        }
+        // The clipboard plugin forwards the platform error as one opaque
+        // string; a desktop read that fails means the clipboard holds no image
+        // (text or empty), which is not an error for the caller.
+        Err(tauri_plugin_clipboard_manager::Error::Clipboard(_)) => return Ok(None),
         Err(error) => {
             return Err(AppError::internal(format!(
                 "The clipboard image could not be read. ({error})"
@@ -752,10 +735,7 @@ pub async fn download_start(
     ensure_main_window(&window)?;
     let file_id = parse_file_id(payload)?;
     let Some(port) = state.sidecar.local_port().await else {
-        return Err(AppError::new(
-            crate::errors::ErrorCode::ConnectionClosed,
-            "The Yggdrasil connection is not ready. Save a ticket and reconnect.",
-        ));
+        return Err(crate::errors::connection_not_ready());
     };
     state.downloads.start(&file_id, port)
 }
@@ -800,6 +780,27 @@ pub async fn download_delete(
     ensure_main_window(&window)?;
     let file_id = parse_file_id(payload)?;
     state.downloads.delete(&file_id)
+}
+
+/// What the user chose in the "open download" dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenTarget {
+    Open,
+    Reveal,
+    Cancelled,
+}
+
+/// Maps the dialog answer to one action. An executable download can only be
+/// revealed, never opened, so the pattern is a plain decision table.
+pub fn open_download_target(executable: bool, choice: &MessageDialogResult) -> OpenTarget {
+    match choice {
+        MessageDialogResult::Yes if !executable => OpenTarget::Open,
+        MessageDialogResult::Ok if executable => OpenTarget::Reveal,
+        MessageDialogResult::No => OpenTarget::Reveal,
+        MessageDialogResult::Custom(label) if label == "Open" && !executable => OpenTarget::Open,
+        MessageDialogResult::Custom(label) if label == "Show in folder" => OpenTarget::Reveal,
+        _ => OpenTarget::Cancelled,
+    }
 }
 
 #[tauri::command]
@@ -850,33 +851,18 @@ pub async fn download_open(
             )
         })
         .blocking_show_with_result();
-    match choice {
-        MessageDialogResult::Yes | MessageDialogResult::Ok if !executable => state
+    match open_download_target(executable, &choice) {
+        OpenTarget::Open => state
             .app
             .opener()
             .open_path(path.to_string_lossy().into_owned(), None::<&str>)
             .map_err(|_| AppError::internal("The downloaded file could not be opened.")),
-        MessageDialogResult::Ok if executable => state
+        OpenTarget::Reveal => state
             .app
             .opener()
             .reveal_item_in_dir(&path)
             .map_err(|_| AppError::internal("The download folder could not be opened.")),
-        MessageDialogResult::No => state
-            .app
-            .opener()
-            .reveal_item_in_dir(&path)
-            .map_err(|_| AppError::internal("The download folder could not be opened.")),
-        MessageDialogResult::Custom(label) if label == "Open" && !executable => state
-            .app
-            .opener()
-            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
-            .map_err(|_| AppError::internal("The downloaded file could not be opened.")),
-        MessageDialogResult::Custom(label) if label == "Show in folder" => state
-            .app
-            .opener()
-            .reveal_item_in_dir(&path)
-            .map_err(|_| AppError::internal("The download folder could not be opened.")),
-        _ => Ok(()),
+        OpenTarget::Cancelled => Ok(()),
     }
 }
 
@@ -979,6 +965,51 @@ mod tests {
     }
 
     const TICKET: &str = "ygg://[202:24ae:c219:8a4a:de94:eae2:b97e:ac87]:4242?key=3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
+
+    #[test]
+    fn maps_every_open_download_choice() {
+        let custom = |label: &str| MessageDialogResult::Custom(label.to_owned());
+        // Not executable: Open, reveal, cancel.
+        assert_eq!(
+            open_download_target(false, &MessageDialogResult::Yes),
+            OpenTarget::Open
+        );
+        assert_eq!(
+            open_download_target(false, &custom("Open")),
+            OpenTarget::Open
+        );
+        assert_eq!(
+            open_download_target(false, &custom("Show in folder")),
+            OpenTarget::Reveal
+        );
+        assert_eq!(
+            open_download_target(false, &custom("Cancel")),
+            OpenTarget::Cancelled
+        );
+        // Executable: the dialog only offers reveal or cancel.
+        assert_eq!(
+            open_download_target(true, &MessageDialogResult::Ok),
+            OpenTarget::Reveal
+        );
+        assert_eq!(
+            open_download_target(true, &custom("Show in folder")),
+            OpenTarget::Reveal
+        );
+        assert_eq!(
+            open_download_target(true, &custom("Cancel")),
+            OpenTarget::Cancelled
+        );
+        assert_eq!(
+            open_download_target(true, &MessageDialogResult::Yes),
+            OpenTarget::Cancelled,
+            "an executable download is never opened"
+        );
+        // A plain No from a non-executable dialog reveals the folder.
+        assert_eq!(
+            open_download_target(false, &MessageDialogResult::No),
+            OpenTarget::Reveal
+        );
+    }
 
     #[test]
     fn accepts_only_the_main_window_as_a_caller() {

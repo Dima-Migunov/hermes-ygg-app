@@ -50,6 +50,13 @@ async fn main() {
         .find(|pair| pair[0] == "-local-tcp")
         .map(|pair| pair[1].clone());
 
+    // Lets a test keep the mapping unreachable: the node runs but never binds.
+    if std::env::var("YGG_STUB_NO_LISTEN").is_ok() {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    }
+
     if let Some(mapping) = mapping {
         let port = mapping
             .strip_prefix("127.0.0.1:")

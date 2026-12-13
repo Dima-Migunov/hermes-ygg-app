@@ -38,6 +38,8 @@ let scrollToSpy: ReturnType<typeof vi.fn>
 let resizeCallbacks: Array<() => void>
 let observedTargets: Element[]
 let reducedMotion: boolean
+let anchorOffsetReads = 0
+let anchorRectReads = 0
 
 function setMetrics(
   element: HTMLDivElement,
@@ -171,8 +173,20 @@ function rectAt(top: number, height: number): DOMRect {
 function placeAnchor(id: string, top: number): void {
   const item = container!.querySelector(`.message-list > li[data-message-id="${id}"]`)
   if (!item) throw new Error(`missing message anchor ${id}`)
+  // The rail reads `offsetTop`; the rect stays mocked so a test fails loudly if
+  // a per-message layout read comes back.
+  Object.defineProperty(item, 'offsetTop', {
+    get: () => {
+      anchorOffsetReads += 1
+      return top
+    },
+    configurable: true,
+  })
   Object.defineProperty(item, 'getBoundingClientRect', {
-    value: () => rectAt(top, 40),
+    value: () => {
+      anchorRectReads += 1
+      return rectAt(top, 40)
+    },
     configurable: true,
   })
 }
@@ -211,6 +225,8 @@ beforeEach(() => {
   resizeCallbacks = []
   observedTargets = []
   reducedMotion = false
+  anchorOffsetReads = 0
+  anchorRectReads = 0
   scrollToSpy = vi.fn()
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
     const id = nextFrameId++
@@ -583,6 +599,38 @@ describe('rail data', () => {
     runFrames()
 
     expect(railTops()[0]).toBeCloseTo(RAIL_TOP_INSET_PX + (284 / 400) * 536, 3)
+  })
+
+  it('does not measure again while only the streaming message grows', () => {
+    render([message('user-1', 'first', 'user'), message('assistant-1', '')])
+    placeAnchor('user-1', 100)
+    setMetrics(scroller!, 1000, 400, 0)
+    runFrames()
+    expect(markerButtons()).toHaveLength(1)
+    expect(anchorRectReads).toBe(0)
+    const readsAfterFirstMeasure = anchorOffsetReads
+    expect(readsAfterFirstMeasure).toBeGreaterThan(0)
+
+    // Twenty deltas: same message ids, only the assistant content changes.
+    let streamed = ''
+    for (let delta = 0; delta < 20; delta += 1) {
+      streamed += 'token '
+      render([message('user-1', 'first', 'user'), message('assistant-1', streamed)])
+      runFrames()
+    }
+    expect(anchorOffsetReads).toBe(readsAfterFirstMeasure)
+    expect(anchorRectReads).toBe(0)
+
+    // A new message changes the id set, so the rail measures again.
+    render([
+      message('user-1', 'first', 'user'),
+      message('assistant-1', streamed),
+      message('user-2', 'second', 'user'),
+    ])
+    placeAnchor('user-2', 600)
+    runFrames()
+    expect(anchorOffsetReads).toBeGreaterThan(readsAfterFirstMeasure)
+    expect(markerButtons()).toHaveLength(2)
   })
 
   it('resets markers when the session changes', () => {

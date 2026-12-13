@@ -5,9 +5,15 @@ import type {
   DownloadState,
   SessionDeletionResult,
 } from '@shared/protocol'
+import type { PendingAttachment } from './attachments'
 import { bridge } from './bridge'
-import { clearAttachmentPreviewCache, clearDownloadPreviewCache } from './components/MessageItem'
-import { chatReducer, initialChatState, type ChatState } from './state/chatReducer'
+import { clearAttachmentPreviewCache, clearDownloadPreviewCache } from './previewCache'
+import {
+  chatReducer,
+  initialChatState,
+  type ChatState,
+  type PreservedComposerDraft,
+} from './state/chatReducer'
 
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -37,6 +43,12 @@ export interface ChatController {
   deleteDownload(fileId: string): Promise<void>
   openDownload(fileId: string): Promise<void>
   saveDownloadAs(fileId: string): Promise<void>
+  preserveComposer(
+    sessionId: string,
+    draft: string,
+    attachments: PendingAttachment[],
+    queued: PreservedComposerDraft[],
+  ): void
 }
 
 export function useChatController(): ChatController {
@@ -484,6 +496,18 @@ export function useChatController(): ChatController {
     }
   }, [])
 
+  const preserveComposer = useCallback(
+    (
+      sessionId: string,
+      draft: string,
+      attachments: PendingAttachment[],
+      queued: PreservedComposerDraft[],
+    ): void => {
+      dispatch({ type: 'composer/preserved', sessionId, draft, attachments, queued })
+    },
+    [],
+  )
+
   return {
     state,
     createSession,
@@ -504,5 +528,6 @@ export function useChatController(): ChatController {
     deleteDownload,
     openDownload,
     saveDownloadAs,
+    preserveComposer,
   }
 }

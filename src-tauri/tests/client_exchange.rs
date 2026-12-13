@@ -188,6 +188,82 @@ async fn times_out_without_a_challenge() {
     assert_eq!(error.code, ErrorCode::Timeout);
 }
 
+/// The turn budget is one absolute deadline (ygg-transport delta): a chunk that
+/// arrives after it is cut off and never reaches the transcript.
+#[tokio::test]
+async fn a_chunk_after_the_turn_deadline_is_cut_off() {
+    let (listener, port) = bind().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (mut stream, _prompt) = handshake(stream).await;
+        stream
+            .write_all(b"{\"type\":\"start\",\"session_id\":\"default\"}\n")
+            .await
+            .expect("start");
+        stream
+            .write_all(b"{\"type\":\"delta\",\"content\":\"first\"}\n")
+            .await
+            .expect("delta");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = stream
+            .write_all(b"{\"type\":\"delta\",\"content\":\"late\"}\n")
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let timeouts = ExchangeTimeouts {
+        handshake: Duration::from_secs(2),
+        turn: Duration::from_millis(100),
+    };
+    let mut frames = Vec::new();
+    let error = run_exchange_with(port, &identity(), "default", "hi", timeouts, |frame| {
+        frames.push(frame)
+    })
+    .await
+    .expect_err("turn deadline");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert!(frames
+        .iter()
+        .any(|frame| matches!(frame, ServerFrame::Delta { content } if content == "first")));
+    assert!(!frames
+        .iter()
+        .any(|frame| matches!(frame, ServerFrame::Delta { content } if content == "late")));
+}
+
+/// ygg-transport delta: a challenge dripped one byte at a time cannot renew
+/// the 30-second handshake budget (shortened here so the test is fast), and no
+/// frame from that exchange may reach the transcript callback.
+#[tokio::test]
+async fn a_slow_drip_challenge_fails_at_the_handshake_budget() {
+    let (listener, port) = bind().await;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let challenge =
+            format!("{{\"type\":\"challenge\",\"protocol\":1,\"nonce\":\"{NONCE}\"}}\n");
+        for byte in challenge.as_bytes() {
+            if stream.write_all(&[*byte]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let timeouts = ExchangeTimeouts {
+        handshake: Duration::from_millis(120),
+        turn: Duration::from_millis(120),
+    };
+    let mut frames = 0usize;
+    let error = run_exchange_with(port, &identity(), "default", "hi", timeouts, |_| {
+        frames += 1
+    })
+    .await
+    .expect_err("timeout");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(frames, 0, "no frame may reach the transcript callback");
+    server.abort();
+}
+
 #[tokio::test]
 async fn rejects_an_oversized_frame() {
     let (listener, port) = bind().await;
@@ -707,7 +783,7 @@ async fn resumes_a_partial_download_from_an_offset() {
 }
 
 #[tokio::test]
-async fn removes_the_partial_file_when_the_server_sends_too_much() {
+async fn asks_the_caller_to_discard_when_the_server_sends_too_much() {
     let (listener, port) = bind().await;
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -715,17 +791,32 @@ async fn removes_the_partial_file_when_the_server_sends_too_much() {
     });
     let directory = tempfile::tempdir().expect("tempdir");
     let destination = directory.path().join("report.txt");
-    let error = download_file(
+    let mut discarded = false;
+    let error = download_file_with_timeout(
         port,
         &identity(),
         &offer(b"hello world"),
         &destination,
         None,
+        Duration::from_secs(5),
+        || discarded = true,
+        |_| {},
     )
     .await
     .expect_err("excess");
     assert_eq!(error.code, ErrorCode::Protocol);
-    assert!(!destination.exists());
+    assert_eq!(
+        error.message,
+        "The server sent more data than the file offer declared."
+    );
+    assert!(
+        discarded,
+        "the cleanup hook must run for a rejected transfer"
+    );
+    assert!(
+        destination.exists(),
+        "the transfer must not delete the file itself"
+    );
 }
 
 #[tokio::test]
@@ -819,6 +910,7 @@ async fn stops_a_stalled_download_and_keeps_the_partial_file() {
         &destination,
         None,
         Duration::from_millis(200),
+        || {},
         |_| {},
     )
     .await
@@ -828,7 +920,7 @@ async fn stops_a_stalled_download_and_keeps_the_partial_file() {
 }
 
 #[tokio::test]
-async fn removes_the_file_when_the_hash_does_not_match() {
+async fn asks_the_caller_to_discard_when_the_hash_does_not_match() {
     let (listener, port) = bind().await;
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -838,11 +930,32 @@ async fn removes_the_file_when_the_hash_does_not_match() {
     let destination = directory.path().join("report.txt");
     let mut wrong = offer(b"hello world");
     wrong.sha256 = Some("0".repeat(64));
-    let error = download_file(port, &identity(), &wrong, &destination, None)
-        .await
-        .expect_err("hash");
+    let mut discarded = false;
+    let error = download_file_with_timeout(
+        port,
+        &identity(),
+        &wrong,
+        &destination,
+        None,
+        Duration::from_secs(5),
+        || discarded = true,
+        |_| {},
+    )
+    .await
+    .expect_err("hash");
     assert_eq!(error.code, ErrorCode::Protocol);
-    assert!(!destination.exists());
+    assert_eq!(
+        error.message,
+        "The downloaded file failed its SHA-256 check."
+    );
+    assert!(
+        discarded,
+        "the cleanup hook must run for a rejected transfer"
+    );
+    assert!(
+        destination.exists(),
+        "the transfer must not delete the file itself"
+    );
 }
 
 async fn binary_expect(
@@ -977,11 +1090,28 @@ async fn rejects_a_tampered_binary_download() {
     });
     let directory = tempfile::tempdir().expect("tempdir");
     let destination = directory.path().join("report.txt");
-    let error = download_file(port, &identity(), &offer(&content), &destination, None)
-        .await
-        .expect_err("tampered");
+    let mut discarded = false;
+    let error = download_file_with_timeout(
+        port,
+        &identity(),
+        &offer(&content),
+        &destination,
+        None,
+        Duration::from_secs(5),
+        || discarded = true,
+        |_| {},
+    )
+    .await
+    .expect_err("tampered");
     assert_eq!(error.code, ErrorCode::Protocol);
-    assert!(!destination.exists());
+    assert!(
+        discarded,
+        "the cleanup hook must run for a rejected transfer"
+    );
+    assert!(
+        destination.exists(),
+        "the transfer must not delete the file itself"
+    );
 }
 
 #[tokio::test]
@@ -1048,6 +1178,7 @@ async fn stops_a_stalled_binary_download_and_keeps_the_partial_file() {
         &destination,
         None,
         Duration::from_millis(200),
+        || {},
         |_| {},
     )
     .await

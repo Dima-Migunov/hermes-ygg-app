@@ -2,6 +2,10 @@ import type { DownloadState, StoredFileRef, ToolCall } from '@shared/protocol'
 
 export type DownloadMap = Record<string, DownloadState>
 
+/** Shared stable empties, so a re-render does not see a fresh object identity. */
+export const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
+export const EMPTY_DOWNLOADS: DownloadMap = {}
+
 export const PREVIEW_MAX_BYTES = 16 * 1024 * 1024
 
 const PREVIEW_MIMES: Record<string, string> = {

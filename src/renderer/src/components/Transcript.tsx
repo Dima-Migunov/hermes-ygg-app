@@ -1,7 +1,7 @@
 import { useMemo, type WheelEvent } from 'react'
 import type { StoredMessage } from '@shared/protocol'
 import type { IpcApi } from '@shared/ipc'
-import type { DownloadMap, FileActions } from '../fileDownloads'
+import { EMPTY_PENDING_UI_IDS, type DownloadMap, type FileActions } from '../fileDownloads'
 import { useTranscriptScroll } from '../useTranscriptScroll'
 import { useUserMessageRail } from '../useUserMessageRail'
 import type { ToolDefinition } from '@assistant-ui/react'
@@ -9,7 +9,6 @@ import { MessageItem } from './MessageItem'
 import { UserMessageRail } from './UserMessageRail'
 import { Button } from '@/components/ui/button'
 
-const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
 
 interface TranscriptProps {
   messages: StoredMessage[]

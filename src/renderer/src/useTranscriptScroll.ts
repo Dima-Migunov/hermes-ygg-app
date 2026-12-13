@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import type { StoredMessage } from '@shared/protocol'
+import { workCounters } from './workCounters'
 import { MESSAGE_TOP_INSET_PX, messageScrollDestination } from './transcriptGeometry'
 
 export const FOLLOW_THRESHOLD_PX = 48
@@ -248,8 +249,6 @@ export function useTranscriptScroll(
   )
 
   useLayoutEffect(() => {
-    const previous = knownLengthsRef.current
-
     if (seenSessionRef.current !== sessionId) {
       seenSessionRef.current = sessionId
       followingRef.current = true
@@ -257,6 +256,7 @@ export function useTranscriptScroll(
       cancelProgrammaticScroll()
       setNewMessageCount(0)
       setHasUnseenActivity(false)
+      workCounters.lengthMapAllocations += 1
       knownLengthsRef.current = new Map(messages.map((message) => [message.id, message.content.length]))
       const container = containerRef.current
       if (container) container.scrollTop = bottomOffset(container)
@@ -266,18 +266,23 @@ export function useTranscriptScroll(
     let added = 0
     let grew = false
     let ownSubmission = false
-    const next = new Map<string, number>()
+    // PERF-4: update the existing map instead of building a fresh one per change.
+    const lengths = knownLengthsRef.current
+    const present = new Set<string>()
     for (const message of messages) {
-      const knownLength = previous.get(message.id)
+      present.add(message.id)
+      const knownLength = lengths.get(message.id)
       if (knownLength === undefined) {
         added += 1
         if (message.role === 'user') ownSubmission = true
       } else if (message.content.length > knownLength) {
         grew = true
       }
-      next.set(message.id, message.content.length)
+      lengths.set(message.id, message.content.length)
     }
-    knownLengthsRef.current = next
+    for (const id of lengths.keys()) {
+      if (!present.has(id)) lengths.delete(id)
+    }
 
     if (ownSubmission) {
       returnToLatest()

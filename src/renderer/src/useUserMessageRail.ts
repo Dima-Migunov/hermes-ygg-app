@@ -53,6 +53,17 @@ export function useUserMessageRail(
   const [state, setState] = useState<MeasuredRail>(() => emptyRail(null))
   const frameRef = useRef<number | null>(null)
   const hasUserMessages = messages.some((message) => message.role === 'user')
+  // The id -> anchor map only changes when the set of messages changes, so a
+  // streamed delta does not re-scan the DOM.
+  const anchorsRef = useRef<{ key: string; content: HTMLElement | null; anchors: Map<string, HTMLElement> }>(
+    { key: '', content: null, anchors: new Map() },
+  )
+  // Measured-only-on-change key: the user message identities. A streaming
+  // assistant message grows without changing the set of rail anchors.
+  const layoutKey = messages
+    .filter((message) => message.role === 'user')
+    .map((message) => message.id)
+    .join('\u0000')
 
   const measure = useCallback((): void => {
     const container = containerRef.current
@@ -70,18 +81,27 @@ export function useUserMessageRail(
       return
     }
 
-    const anchors = new Map<string, HTMLElement>()
-    content.querySelectorAll<HTMLElement>('[data-message-id]').forEach((element) => {
-      const id = element.dataset.messageId
-      if (id) anchors.set(id, element)
-    })
-    const contentTop = content.getBoundingClientRect().top
+    const key = userMessages.map((message) => message.id).join('\u0000')
+    let cache = anchorsRef.current
+    if (cache.key !== key || cache.content !== content) {
+      const anchors = new Map<string, HTMLElement>()
+      content.querySelectorAll<HTMLElement>('[data-message-id]').forEach((element) => {
+        const id = element.dataset.messageId
+        if (id) anchors.set(id, element)
+      })
+      cache = { key, content, anchors }
+      anchorsRef.current = cache
+    }
+    const anchors = cache.anchors
+    // `offsetTop` is the same geometry as the old per-message rect read minus
+    // the content's own offset, without forcing a layout per message.
+    const contentTop = content.offsetTop
     const markers: RailMarker[] = []
     const destinations: number[] = []
     userMessages.forEach((message, index) => {
       const anchor = anchors.get(message.id)
       if (!anchor) return
-      const offset = Math.max(0, anchor.getBoundingClientRect().top - contentTop)
+      const offset = Math.max(0, anchor.offsetTop - contentTop)
       const displayContent = answerMessageSummary(message.content) ?? message.content
       destinations.push(messageScrollDestination(offset, MESSAGE_TOP_INSET_PX, maxScroll))
       markers.push({
@@ -119,21 +139,21 @@ export function useUserMessageRail(
     })
   }, [measure])
 
+  const scheduleRef = useRef(scheduleMeasure)
+  useEffect(() => {
+    scheduleRef.current = scheduleMeasure
+  }, [scheduleMeasure])
+
   useEffect(() => {
     if (!hasUserMessages) return
-    scheduleMeasure()
+    scheduleRef.current()
     return () => {
       if (frameRef.current !== null) {
         cancelAnimationFrame(frameRef.current)
         frameRef.current = null
       }
     }
-  }, [hasUserMessages, scheduleMeasure])
-
-  const scheduleRef = useRef(scheduleMeasure)
-  useEffect(() => {
-    scheduleRef.current = scheduleMeasure
-  }, [scheduleMeasure])
+  }, [hasUserMessages, layoutKey])
 
   useEffect(() => {
     if (!hasUserMessages) return

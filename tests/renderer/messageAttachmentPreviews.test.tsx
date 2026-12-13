@@ -2,11 +2,11 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StoredAttachment, StoredMessage } from '@shared/protocol'
+import { MessageItem } from '@renderer/components/MessageItem'
 import {
-  MessageItem,
   attachmentPreviewCache,
   clearAttachmentPreviewCache,
-} from '@renderer/components/MessageItem'
+} from '@renderer/previewCache'
 
 const IMAGE: StoredAttachment = {
   id: 'image-1',

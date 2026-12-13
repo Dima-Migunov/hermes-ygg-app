@@ -9,6 +9,7 @@ import type {
   StoredMessage,
 } from '@shared/protocol'
 import App from '@renderer/App'
+import { MAX_CACHED_TRANSCRIPTS } from '@renderer/state/chatReducer'
 import { toThreadMessages } from '@renderer/threadMessages'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
@@ -216,6 +217,22 @@ async function selectSession(element: HTMLElement, title: string): Promise<void>
   })
 }
 
+function pendingAttachmentNames(element: HTMLElement): string[] {
+  return [...element.querySelectorAll('.pending-attachment-name')].map(
+    (item) => item.textContent ?? '',
+  )
+}
+
+async function attachFile(element: HTMLElement, file: File): Promise<void> {
+  const input = visibleWorkspace(element).querySelector<HTMLInputElement>('input[type="file"]')
+  if (!input) throw new Error('Missing file input')
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+  await act(async () => {
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await vi.waitFor(() => expect(pendingAttachmentNames(visibleWorkspace(element))).toHaveLength(1))
+}
+
 function visibleWorkspace(element: HTMLElement): HTMLElement {
   return element.querySelector<HTMLElement>('.chat-view:not([hidden])')!
 }
@@ -320,6 +337,121 @@ afterEach(async () => {
 })
 
 describe('responsive app state', () => {
+  it('measures the retained workspaces and message copies after 50 sessions', async () => {
+    const many = Array.from({ length: 50 }, (_value, index) => ({
+      id: `session-${index}`,
+      title: `Session ${index}`,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: `2026-01-01T00:${String(index).padStart(2, '0')}:00.000Z`,
+    }))
+    const history = Array.from({ length: 3 }, (_value, index) =>
+      stored(`message-${index}`, `message ${index}`),
+    )
+    api.listSessions.mockResolvedValue(many)
+    api.getActiveSession.mockResolvedValue({ session: many[0], messages: history })
+    api.activateSession.mockImplementation(async (id: string) => ({
+      session: many.find((item) => item.id === id)!,
+      messages: history,
+    }))
+
+    const element = await mount()
+    for (const item of many.slice(1)) await selectSession(element, item.title)
+
+    const mounted = element.querySelectorAll('[data-session-id]').length
+    const copies = element.querySelectorAll('[data-session-id] .message-list > li').length
+    console.log(`[work] after 50 sessions: mounted workspaces ${mounted}, message copies ${copies}`)
+    expect(mounted).toBe(MAX_CACHED_TRANSCRIPTS + 1)
+    expect(copies).toBeLessThanOrEqual(mounted * history.length)
+  })
+
+  it('restores the draft and queue of a released workspace', async () => {
+    const many = Array.from({ length: MAX_CACHED_TRANSCRIPTS + 3 }, (_value, index) => ({
+      id: `session-${index}`,
+      title: `Session ${index}`,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: `2026-01-01T00:00:0${index}.000Z`,
+    }))
+    api.listSessions.mockResolvedValue(many)
+    api.getActiveSession.mockResolvedValue({ session: many[0], messages: [] })
+    api.activateSession.mockImplementation(async (id: string) => ({
+      session: many.find((item) => item.id === id)!,
+      messages: [],
+    }))
+
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    type(element, 'queued in a')
+    await pressEnter(element)
+    await flushRuntime()
+    expect(queueTexts(visibleWorkspace(element))).toEqual(['queued in a'])
+    type(element, 'unsent draft')
+
+    // Visiting enough sessions releases session 0 from the mounted set.
+    for (const item of many.slice(1)) await selectSession(element, item.title)
+    expect(element.querySelector('[data-session-id="session-0"]')).toBeNull()
+
+    await selectSession(element, many[0].title)
+    expect(textarea(visibleWorkspace(element)).value).toBe('unsent draft')
+    expect(queueTexts(visibleWorkspace(element))).toEqual(['queued in a'])
+  })
+
+  it('restores a released draft together with its pending attachment', async () => {
+    const many = Array.from({ length: MAX_CACHED_TRANSCRIPTS + 3 }, (_value, index) => ({
+      id: `session-${index}`,
+      title: `Session ${index}`,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: `2026-01-01T00:00:0${index}.000Z`,
+    }))
+    api.listSessions.mockResolvedValue(many)
+    api.getActiveSession.mockResolvedValue({ session: many[0], messages: [] })
+    api.activateSession.mockImplementation(async (id: string) => ({
+      session: many.find((item) => item.id === id)!,
+      messages: [],
+    }))
+
+    const element = await mount()
+    type(element, 'draft with a file')
+    await attachFile(element, new File([new Uint8Array([1, 2, 3])], 'notes.pdf', {
+      type: 'application/pdf',
+    }))
+    expect(pendingAttachmentNames(visibleWorkspace(element))).toEqual(['notes.pdf'])
+
+    for (const item of many.slice(1)) await selectSession(element, item.title)
+    expect(element.querySelector('[data-session-id="session-0"]')).toBeNull()
+
+    await selectSession(element, many[0].title)
+    expect(textarea(visibleWorkspace(element)).value).toBe('draft with a file')
+    expect(pendingAttachmentNames(visibleWorkspace(element))).toEqual(['notes.pdf'])
+  })
+
+  it('bounds the mounted session workspaces to the retention limit', async () => {
+    const many = Array.from({ length: MAX_CACHED_TRANSCRIPTS + 4 }, (_value, index) => ({
+      id: `session-${index}`,
+      title: `Session ${index}`,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: `2026-01-01T00:00:0${index}.000Z`,
+    }))
+    api.listSessions.mockResolvedValue(many)
+    api.getActiveSession.mockResolvedValue({ session: many[0], messages: [] })
+    api.activateSession.mockImplementation(async (id: string) => ({
+      session: many.find((item) => item.id === id)!,
+      messages: [],
+    }))
+
+    const element = await mount()
+    for (const item of many.slice(1)) await selectSession(element, item.title)
+
+    const mounted = [...element.querySelectorAll('[data-session-id]')].map((node) =>
+      node.getAttribute('data-session-id'),
+    )
+    // The active session plus the retention limit, never one workspace per visit.
+    expect(mounted).toHaveLength(MAX_CACHED_TRANSCRIPTS + 1)
+    expect(mounted[0]).toBe(many[many.length - 1].id)
+    expect(new Set(mounted).size).toBe(mounted.length)
+  })
+
   it('uses the 720 px boundary without remounting chat state', async () => {
     const element = await mount()
     const app = element.querySelector<HTMLElement>('.app')!

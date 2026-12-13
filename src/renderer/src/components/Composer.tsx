@@ -16,14 +16,16 @@ import {
   slashCommandQuery,
 } from '../composer'
 import {
-  MAX_ATTACHMENT_COUNT,
   fileIdentity,
-  fileToAttachment,
   formatAttachmentSize,
-  isValidAttachmentCount,
-  isValidTotalAttachmentSize,
   type PendingAttachment,
 } from '../attachments'
+import {
+  AttachmentQueue,
+  addAttachments,
+  attachmentsAfterFailedSend,
+  draftAfterFailedSend,
+} from '../composerAttachments'
 import { ComposerMetadata } from './ComposerMetadata'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -53,6 +55,14 @@ interface ComposerProps {
   inputId?: string
   draftFill?: { text: string; nonce: number } | null
   promptHistory?: IpcApi['promptHistory']
+  /** Draft restored when a released workspace is mounted again. */
+  initialDraft?: string
+  /** Reports every draft edit so a released workspace can preserve it. */
+  onDraftChange?: (text: string) => void
+  /** Pending attachments restored with the draft. */
+  initialAttachments?: PendingAttachment[]
+  /** Reports the pending attachments so a released workspace preserves them. */
+  onAttachmentsChange?: (attachments: PendingAttachment[]) => void
 }
 
 export function Composer({
@@ -73,10 +83,16 @@ export function Composer({
   inputId = 'composer-input',
   draftFill,
   promptHistory,
+  initialDraft,
+  onDraftChange,
+  initialAttachments,
+  onAttachmentsChange,
 }: ComposerProps) {
-  const [text, setText] = useState('')
+  const [text, setText] = useState(initialDraft ?? '')
   const [submitting, setSubmitting] = useState(false)
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const [attachments, setAttachments] = useState<PendingAttachment[]>(
+    () => initialAttachments ?? [],
+  )
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
   const [commands, setCommands] = useState<SlashCommand[] | null>(null)
@@ -87,13 +103,26 @@ export function Composer({
   const commandMenuRef = useRef<HTMLUListElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const dragDepth = useRef(0)
-  const attachmentsRef = useRef<PendingAttachment[]>([])
-  const additionQueue = useRef<Promise<void>>(Promise.resolve())
+  const attachmentsRef = useRef<PendingAttachment[]>(initialAttachments ?? [])
+  const additionQueue = useRef(new AttachmentQueue())
   const draftGeneration = useRef(0)
   const historyEntries = useRef<string[]>([])
   const historyIndex = useRef<number | null>(null)
   const historyLoading = useRef(false)
   const historyRequest = useRef(0)
+
+  // Kept in a ref so a caller that re-renders per keystroke cannot loop.
+  const draftChangeRef = useRef(onDraftChange)
+  draftChangeRef.current = onDraftChange
+  useEffect(() => {
+    draftChangeRef.current?.(text)
+  }, [text])
+
+  const attachmentsChangeRef = useRef(onAttachmentsChange)
+  attachmentsChangeRef.current = onAttachmentsChange
+  useEffect(() => {
+    attachmentsChangeRef.current?.(attachments)
+  }, [attachments])
 
   const resetHistory = (): void => {
     historyEntries.current = []
@@ -179,54 +208,20 @@ export function Composer({
     setAttachments(next)
   }
 
-  const addFilesNow = async (
-    files: File[],
-    generation: number,
-  ): Promise<void> => {
-    let error: string | null = null
-
-    for (const file of files) {
-      // The draft was submitted or reset while an earlier file was still reading.
-      if (draftGeneration.current !== generation) return
-      const key = fileIdentity(file)
-      if (attachmentsRef.current.some((attachment) => attachment.sourceKey === key)) {
-        continue
-      }
-      const current = attachmentsRef.current
-      if (!isValidAttachmentCount(current.length + 1)) {
-        error = `You can attach at most ${MAX_ATTACHMENT_COUNT} files.`
-        break
-      }
-
-      try {
-        const attachment = await fileToAttachment(file)
-        // Re-read after the async read so a removal or another addition is respected.
-        const latest = attachmentsRef.current
-        if (draftGeneration.current !== generation) return
-        if (!isValidAttachmentCount(latest.length + 1)) {
-          error = `You can attach at most ${MAX_ATTACHMENT_COUNT} files.`
-          break
-        }
-        const total = latest.reduce((sum, item) => sum + item.size, 0) + attachment.size
-        if (!isValidTotalAttachmentSize(total)) {
-          error = 'Attachments exceed the 25 MiB total limit.'
-          continue
-        }
-        applyAttachments([...latest, { ...attachment, sourceKey: key }])
-      } catch (cause) {
-        error = cause instanceof Error ? cause.message : 'Attachment could not be read.'
-      }
-    }
-
+  const addFilesNow = async (files: File[], generation: number): Promise<void> => {
+    const error = await addAttachments({
+      files,
+      current: () => attachmentsRef.current,
+      onChange: applyAttachments,
+      isStale: () => draftGeneration.current !== generation,
+    })
     if (draftGeneration.current === generation) setAttachmentError(error)
   }
 
   // Additions are queued so two reads that start together cannot overwrite each other.
   const addFiles = (files: File[]): Promise<void> => {
     const generation = draftGeneration.current
-    const task = additionQueue.current.then(() => addFilesNow(files, generation))
-    additionQueue.current = task.catch(() => undefined)
-    return task
+    return additionQueue.current.run(() => addFilesNow(files, generation))
   }
 
   const paste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
@@ -320,9 +315,8 @@ export function Composer({
     }
 
     if (!started) {
-      // Restore the draft unless a newer edit already replaced it.
-      setText((current) => (current.length > 0 ? current : value))
-      if (attachmentsRef.current.length === 0) applyAttachments(pending)
+      setText((current) => draftAfterFailedSend(current, value))
+      applyAttachments(attachmentsAfterFailedSend(attachmentsRef.current, pending))
     }
   }
 

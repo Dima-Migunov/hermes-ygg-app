@@ -1,5 +1,6 @@
 import type { ThreadAssistantMessagePart } from '@assistant-ui/react'
 import type { ToolCall, UiToolMode } from '@shared/protocol'
+import { workCounters } from './workCounters'
 
 type ToolPart = Extract<ThreadAssistantMessagePart, { type: 'tool-call' }>
 type IdentifiedToolCall = ToolCall & { id: string; idMissing: boolean }
@@ -47,6 +48,7 @@ export function buildAssistantContent(
   calls: readonly ToolCall[],
   toolIdPrefix: string,
 ): ThreadAssistantMessagePart[] {
+  workCounters.contentBuilds += 1
   if (calls.length === 0) {
     return content ? [{ type: 'text', text: content }] : []
   }

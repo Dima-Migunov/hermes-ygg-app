@@ -19,8 +19,45 @@ export function isValidTotalAttachmentSize(total: number): boolean {
   return Number.isSafeInteger(total) && total >= 0 && total <= MAX_TOTAL_ATTACHMENT_BYTES
 }
 
+export type AttachmentRejection = 'count' | 'total' | 'duplicate'
+
+/**
+ * The one attachment ladder: unique ids, at most `MAX_ATTACHMENT_COUNT`
+ * entries, and a bounded total size. Callers either reject the whole payload
+ * (the IPC bridge) or skip the entry (stored/runtime history), so the rules
+ * live here once.
+ */
+export function createAttachmentLadder(): {
+  accept(id: string, size: number): AttachmentRejection | null
+  readonly size: number
+  readonly totalSize: number
+} {
+  const ids = new Set<string>()
+  let total = 0
+  return {
+    accept(id: string, size: number): AttachmentRejection | null {
+      if (ids.has(id)) return 'duplicate'
+      if (!isValidAttachmentCount(ids.size + 1)) return 'count'
+      const nextTotal = total + size
+      if (!isValidTotalAttachmentSize(nextTotal)) return 'total'
+      ids.add(id)
+      total = nextTotal
+      return null
+    },
+    get size(): number {
+      return ids.size
+    },
+    get totalSize(): number {
+      return total
+    },
+  }
+}
+
+// Compiled once: the rule is applied inside loops over files and attachments.
+const ATTACHMENT_ID_PATTERN = new RegExp(`^[A-Za-z0-9_-]{1,${MAX_ATTACHMENT_ID_LENGTH}}$`)
+
 export function isValidAttachmentId(id: string): boolean {
-  return new RegExp(`^[A-Za-z0-9_-]{1,${MAX_ATTACHMENT_ID_LENGTH}}$`).test(id)
+  return ATTACHMENT_ID_PATTERN.test(id)
 }
 
 export function isSafeAttachmentName(name: string): boolean {
