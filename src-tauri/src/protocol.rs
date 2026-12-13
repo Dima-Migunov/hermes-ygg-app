@@ -379,6 +379,7 @@ pub struct ToolCall {
     pub name: String,
     pub arguments: Value,
     pub truncated: bool,
+    pub line_index: i64,
     pub mode: Option<String>,
     pub title: Option<String>,
     pub display: Option<String>,
@@ -822,6 +823,7 @@ fn parse_tool(record: &serde_json::Map<String, Value>) -> ServerFrame {
             .get("truncated")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        line_index: -1,
         mode,
         title: record
             .get("title")

@@ -159,6 +159,43 @@ describe('generative prompt_user toolkit', () => {
     })
   })
 
+  it('submits a card form whose confirm carries no action', async () => {
+    const { respond } = renderPrompt({
+      question: 'Обновлять Hermes?',
+      components: JSON.stringify([
+        {
+          _type: 'Card',
+          asForm: true,
+          title: 'Обновление системы',
+          confirm: { label: 'OK' },
+          cancel: { label: 'Отмена' },
+          children: [
+            {
+              _type: 'RadioGroup',
+              label: 'Hermes',
+              name: 'hermes',
+              required: true,
+              defaultValue: 'update',
+              options: [
+                { label: 'Обновить сейчас', value: 'update' },
+                { label: 'Не обновлять', value: 'skip' },
+              ],
+            },
+          ],
+        },
+      ]),
+    })
+
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-aui="card-confirm"]')!.click()
+      await Promise.resolve()
+    })
+
+    expect(respond).toHaveBeenCalledExactlyOnceWith('call-1', 'answer', {
+      value: { hermes: 'update' },
+    })
+  })
+
   it('adds a submit action to a simple prompt with choices', async () => {
     const { respond } = renderPrompt({
       question: 'Which country?',

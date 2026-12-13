@@ -98,15 +98,41 @@ function promptChildren(node: unknown): unknown[] {
 
 /** A simple options prompt has no Form/Button, so add the missing submit action. */
 function withPromptSubmit(node: unknown): unknown {
-  if (hasSubmitControl(node)) return node
+  const prepared = withCardSubmit(node)
+  if (hasSubmitControl(prepared)) return prepared
   const submit = { _type: 'Button', label: 'Send', submit: true }
-  if (isRecord(node) && node._type === 'Form') {
-    return { ...node, children: [...promptChildren(node.children), submit] }
+  if (isRecord(prepared) && prepared._type === 'Form') {
+    return { ...prepared, children: [...promptChildren(prepared.children), submit] }
   }
   return {
     _type: 'Form',
     _action: { type: 'answer' },
-    children: [...promptChildren(node), submit],
+    children: [...promptChildren(prepared), submit],
+  }
+}
+
+function hasAction(node: Record<string, unknown>): boolean {
+  return isRecord(node.$action) || isRecord(node._action)
+}
+
+/**
+ * A `Card` with `asForm` submits through the card's action, and its confirm
+ * button carries none of its own; without an action the click is a no-op.
+ */
+function withCardSubmit(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withCardSubmit)
+  if (!isRecord(node)) return node
+  const children = 'children' in node ? withCardSubmit(node.children) : undefined
+  const needsAction =
+    node._type === 'Card' &&
+    node.asForm === true &&
+    isRecord(node.confirm) &&
+    !hasAction(node) &&
+    !hasAction(node.confirm)
+  return {
+    ...node,
+    ...(needsAction ? { _action: { type: 'answer' } } : {}),
+    ...(children === undefined ? {} : { children }),
   }
 }
 

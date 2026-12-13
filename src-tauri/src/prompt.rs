@@ -12,9 +12,60 @@ use crate::downloads::DownloadManager;
 use crate::errors::{AppError, ErrorCode};
 use crate::events::{EventSink, PromptEvent};
 use crate::identity::Identity;
-use crate::protocol::{is_valid_session_id, ServerFrame, PROMPT_TEXT_LIMIT};
+use crate::protocol::{is_valid_session_id, ServerFrame, ToolCall, PROMPT_TEXT_LIMIT};
 use crate::sessions::{SessionStore, StoredAttachment, StoredFileRef};
 use crate::sidecar::manager::SidecarManager;
+
+const MAX_PENDING_TOOLS: usize = 64;
+
+/// Holds progress tool frames until the text line each one describes arrives.
+///
+/// The server sends a tool frame before the delta that renders its summary line,
+/// so the line number only exists once the delta is inspected.
+struct ToolLineMatcher {
+    pending: Vec<ToolCall>,
+    line_count: usize,
+    at_line_start: bool,
+}
+
+impl ToolLineMatcher {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            line_count: 0,
+            at_line_start: true,
+        }
+    }
+
+    fn push(&mut self, call: ToolCall) {
+        if self.pending.len() >= MAX_PENDING_TOOLS {
+            self.pending.clear();
+            return;
+        }
+        self.pending.push(call);
+    }
+
+    /// Matches pending tools to the non-empty lines of one delta, in stream order.
+    fn match_lines(&mut self, content: &str) -> Vec<(ToolCall, usize)> {
+        let segments: Vec<&str> = content.split('\n').collect();
+        let base = self.line_count;
+        let mut candidates = Vec::new();
+        for (position, segment) in segments.iter().enumerate() {
+            if (position > 0 || self.at_line_start) && !segment.trim().is_empty() {
+                candidates.push(base + position);
+            }
+        }
+        let matched = self.pending.len().min(candidates.len());
+        let tools: Vec<ToolCall> = self.pending.drain(..matched).collect();
+        self.line_count += segments.len() - 1;
+        self.at_line_start = content.is_empty() || content.ends_with('\n');
+        tools.into_iter().zip(candidates).collect()
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
 
 pub struct PromptCoordinator {
     identity: Identity,
@@ -158,7 +209,7 @@ impl PromptCoordinator {
             let sessions_for_callback = sessions.clone();
             let downloads_for_callback = Arc::clone(&downloads);
             let events_for_callback = Arc::clone(&events);
-            let mut tool_index = 0usize;
+            let mut matcher = ToolLineMatcher::new();
 
             let result = run_exchange_full(
                 local_port,
@@ -175,6 +226,30 @@ impl PromptCoordinator {
                         });
                     }
                     ServerFrame::Delta { content } => {
+                        for (mut call, line_index) in matcher.match_lines(&content) {
+                            call.line_index = line_index as i64;
+                            if let Ok(value) = serde_json::to_value(&call) {
+                                let _ = sessions_for_callback.append_tool_call(
+                                    &session_for_callback,
+                                    &assistant_for_callback,
+                                    value,
+                                );
+                            }
+                            events_for_callback.prompt_event(PromptEvent::Tool {
+                                request_id: request_for_callback.clone(),
+                                session_id: session_for_callback.clone(),
+                                id: call.id,
+                                name: call.name,
+                                arguments: call.arguments,
+                                truncated: call.truncated,
+                                line_index: line_index as i64,
+                                content_offset: None,
+                                mode: None,
+                                title: call.title,
+                                display: call.display,
+                                ui_request_id: None,
+                            });
+                        }
                         sessions_for_callback.append_delta(
                             &session_for_callback,
                             &assistant_for_callback,
@@ -187,6 +262,7 @@ impl PromptCoordinator {
                     }
                     ServerFrame::Done { metadata } => {
                         terminal_for_callback.store(true, Ordering::SeqCst);
+                        matcher.clear();
                         if let Some(metadata) = metadata.clone() {
                             let _ = sessions_for_callback.set_message_metadata(
                                 &session_for_callback,
@@ -204,6 +280,7 @@ impl PromptCoordinator {
                     }
                     ServerFrame::Error { message } => {
                         terminal_for_callback.store(true, Ordering::SeqCst);
+                        matcher.clear();
                         let _ = sessions_for_callback.fail_assistant(
                             &session_for_callback,
                             &assistant_for_callback,
@@ -218,29 +295,32 @@ impl PromptCoordinator {
                         });
                     }
                     ServerFrame::Tool(call) => {
-                        if let Ok(value) = serde_json::to_value(&call) {
-                            let _ = sessions_for_callback.append_tool_call(
-                                &session_for_callback,
-                                &assistant_for_callback,
-                                value,
-                            );
+                        if call.mode.is_some() {
+                            // UI calls render as blocks, not progress lines.
+                            if let Ok(value) = serde_json::to_value(&call) {
+                                let _ = sessions_for_callback.append_tool_call(
+                                    &session_for_callback,
+                                    &assistant_for_callback,
+                                    value,
+                                );
+                            }
+                            events_for_callback.prompt_event(PromptEvent::Tool {
+                                request_id: request_for_callback.clone(),
+                                session_id: session_for_callback.clone(),
+                                id: call.id,
+                                name: call.name,
+                                arguments: call.arguments,
+                                truncated: call.truncated,
+                                line_index: -1,
+                                content_offset: None,
+                                mode: call.mode,
+                                title: call.title,
+                                display: call.display,
+                                ui_request_id: call.request_id,
+                            });
+                        } else {
+                            matcher.push(call);
                         }
-                        let line_index = tool_index;
-                        tool_index += 1;
-                        events_for_callback.prompt_event(PromptEvent::Tool {
-                            request_id: request_for_callback.clone(),
-                            session_id: session_for_callback.clone(),
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                            truncated: call.truncated,
-                            line_index,
-                            content_offset: None,
-                            mode: call.mode.clone(),
-                            title: call.title.clone(),
-                            display: call.display.clone(),
-                            ui_request_id: call.request_id.clone(),
-                        });
                     }
                     ServerFrame::ToolWait(control) => {
                         events_for_callback.prompt_event(PromptEvent::ToolWait {
@@ -485,5 +565,63 @@ fn response_type_for(mode: &str) -> String {
         "spec_validation".to_owned()
     } else {
         "answer".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(name: &str) -> ToolCall {
+        ToolCall {
+            id: Some(name.to_owned()),
+            name: name.to_owned(),
+            arguments: json!({}),
+            truncated: false,
+            line_index: -1,
+            mode: None,
+            title: None,
+            display: None,
+            request_id: None,
+        }
+    }
+
+    #[test]
+    fn matches_progress_tools_to_the_lines_that_follow_them() {
+        let mut matcher = ToolLineMatcher::new();
+        matcher.push(call("one"));
+        matcher.push(call("two"));
+
+        let first = matcher.match_lines("💻 Running one");
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].0.name.as_str(), first[0].1), ("one", 0));
+
+        let second = matcher.match_lines("\n💻 Running two");
+        assert_eq!(second.len(), 1);
+        assert_eq!((second[0].0.name.as_str(), second[0].1), ("two", 1));
+    }
+
+    #[test]
+    fn counts_lines_across_deltas_split_mid_line() {
+        let mut matcher = ToolLineMatcher::new();
+        assert!(matcher.match_lines("first\nsec").is_empty());
+        matcher.push(call("one"));
+        assert!(matcher.match_lines("ond").is_empty());
+        let matched = matcher.match_lines("\nthird");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].1, 2);
+    }
+
+    #[test]
+    fn drops_pending_tools_past_the_cap() {
+        let mut matcher = ToolLineMatcher::new();
+        for _ in 0..=MAX_PENDING_TOOLS {
+            matcher.push(call("one"));
+        }
+        assert!(matcher.match_lines("line\n").is_empty());
+        matcher.push(call("two"));
+        let matched = matcher.match_lines("💻 Running");
+        assert_eq!(matched.len(), 1);
     }
 }

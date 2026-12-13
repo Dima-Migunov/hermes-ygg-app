@@ -475,12 +475,13 @@ pub async fn prompt_respond(
     window: WebviewWindow,
     state: State<'_, AppState>,
     payload: UiResponsePayload,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     ensure_main_window(&window)?;
     let (request_id, tool_call_id, response_type, body) = parse_ui_response(payload)?;
     state
         .coordinator
-        .respond_ui(&request_id, &tool_call_id, &response_type, body)
+        .respond_ui(&request_id, &tool_call_id, &response_type, body)?;
+    Ok(true)
 }
 
 #[tauri::command]

@@ -37,7 +37,7 @@ pub enum PromptEvent {
         name: String,
         arguments: Value,
         truncated: bool,
-        line_index: usize,
+        line_index: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         content_offset: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
