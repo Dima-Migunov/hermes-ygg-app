@@ -1,14 +1,6 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
-import {
-  type ClientConfig,
-  type Identity,
-  type UiResponseFrame,
-  type ServerFrame,
-  type UiResponseType,
-  type UiToolDisplay,
-  type UiToolMetadata,
-  type UiToolMode,
-} from '@shared/protocol'
+import { type UiResponseFrame, type ServerFrame, type UiResponseType, type UiToolDisplay, type UiToolMetadata, type UiToolMode } from 'hermes-app-common'
+import { type ClientConfig, type Identity } from '@shared/protocol'
 
 describe('shared protocol types', () => {
   it('models the Yggdrasil identity and ticket-only configuration', () => {

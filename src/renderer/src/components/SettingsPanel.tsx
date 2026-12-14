@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ClientConfig, Identity } from '@shared/protocol'
-import { CopyButton } from './CopyButton'
-import { Button } from '@/components/ui/button'
-import { Label } from '@/components/ui/label'
-import { Textarea } from '@/components/ui/textarea'
+import { CopyButton } from 'hermes-app-common'
+import { Button } from 'hermes-app-common'
+import { Label } from 'hermes-app-common'
+import { Textarea } from 'hermes-app-common'
 
 interface SettingsPanelProps {
   identity: Identity | null

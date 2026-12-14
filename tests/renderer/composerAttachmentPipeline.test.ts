@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { PendingAttachment } from '@renderer/attachments'
+import type { PendingAttachment } from 'hermes-app-common'
 import {
   ATTACHMENT_COUNT_ERROR,
   ATTACHMENT_TOTAL_ERROR,

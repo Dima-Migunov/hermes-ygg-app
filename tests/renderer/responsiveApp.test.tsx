@@ -1,13 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type {
-  ConnectionStatus,
-  PromptEvent,
-  SessionSnapshot,
-  SessionSummary,
-  StoredMessage,
-} from '@shared/protocol'
+import type { ConnectionStatus, PromptEvent, SessionSnapshot, SessionSummary, StoredMessage } from 'hermes-app-common'
 import App from '@renderer/App'
 import { MAX_CACHED_TRANSCRIPTS } from '@renderer/state/chatReducer'
 import { toThreadMessages } from '@renderer/threadMessages'

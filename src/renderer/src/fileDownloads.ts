@@ -1,4 +1,4 @@
-import type { DownloadState, StoredFileRef, ToolCall } from '@shared/protocol'
+import type { DownloadState, StoredFileRef, ToolCall } from 'hermes-app-common'
 
 export type DownloadMap = Record<string, DownloadState>
 

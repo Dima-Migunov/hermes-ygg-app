@@ -1,16 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type {
-  DownloadState,
-  PromptEvent,
-  SessionDeletionResult,
-  SessionSnapshot,
-  SessionSummary,
-  StoredAttachment,
-  StoredFileRef,
-  ToolCall,
-} from '@shared/protocol'
+import type { DownloadState, PromptEvent, SessionDeletionResult, SessionSnapshot, SessionSummary, StoredAttachment, StoredFileRef, ToolCall } from 'hermes-app-common'
 import App from '@renderer/App'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

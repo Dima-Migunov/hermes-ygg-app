@@ -1,21 +1,6 @@
-import type { PendingAttachment } from '../attachments'
-import type {
-  AppNotice,
-  ClientConfig,
-  ConnectionStatus,
-  DownloadState,
-  ErrorCode,
-  Identity,
-  ModelCatalog,
-  PromptEvent,
-  ResponseMetadata,
-  SessionDeletionResult,
-  SessionSnapshot,
-  SessionSummary,
-  StoredFileRef,
-  StoredMessage,
-  ToolCall,
-} from '@shared/protocol'
+import type { PendingAttachment } from 'hermes-app-common'
+import type { AppNotice, ConnectionStatus, DownloadState, ErrorCode, ModelCatalog, PromptEvent, ResponseMetadata, SessionDeletionResult, SessionSnapshot, SessionSummary, StoredFileRef, StoredMessage, ToolCall } from 'hermes-app-common'
+import type { ClientConfig, Identity } from '@shared/protocol'
 import { workCounters } from '../workCounters'
 import { latestResponseMetadata } from '../threadMessages'
 

@@ -1,5 +1,5 @@
 import type { ThreadAssistantMessagePart } from '@assistant-ui/react'
-import type { ToolCall, UiToolMode } from '@shared/protocol'
+import type { ToolCall, UiToolMode } from 'hermes-app-common'
 import { workCounters } from './workCounters'
 
 type ToolPart = Extract<ThreadAssistantMessagePart, { type: 'tool-call' }>

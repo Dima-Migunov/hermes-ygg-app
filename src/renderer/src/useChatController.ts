@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
-import type {
-  ClientConfig,
-  ConnectionStatus,
-  DownloadState,
-  SessionDeletionResult,
-} from '@shared/protocol'
-import type { PendingAttachment } from './attachments'
+import type { ConnectionStatus, DownloadState, SessionDeletionResult } from 'hermes-app-common'
+import type { ClientConfig } from '@shared/protocol'
+import type { PendingAttachment } from 'hermes-app-common'
 import { bridge } from './bridge'
 import { clearAttachmentPreviewCache, clearDownloadPreviewCache } from './previewCache'
 import {

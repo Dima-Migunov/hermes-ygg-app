@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { DownloadState, StoredFileRef, StoredMessage, ToolCall } from '@shared/protocol'
+import type { DownloadState, StoredFileRef, StoredMessage, ToolCall } from 'hermes-app-common'
 import { MessageItem } from '@renderer/components/MessageItem'
 import { clearDownloadPreviewCache } from '@renderer/previewCache'
 import {

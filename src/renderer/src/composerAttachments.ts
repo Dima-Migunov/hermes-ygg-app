@@ -6,7 +6,7 @@ import {
   isValidAttachmentCount,
   isValidTotalAttachmentSize,
   type PendingAttachment,
-} from './attachments'
+} from 'hermes-app-common'
 
 export const ATTACHMENT_COUNT_ERROR = `You can attach at most ${MAX_ATTACHMENT_COUNT} files.`
 export const ATTACHMENT_TOTAL_ERROR = `Attachments exceed the ${

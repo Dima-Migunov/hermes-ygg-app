@@ -7,28 +7,28 @@ import {
   type DragEvent,
   type RefObject,
 } from 'react'
-import type { ResponseMetadata, SlashCommand } from '@shared/protocol'
+import type { ResponseMetadata, SlashCommand } from 'hermes-app-common'
 import type { IpcApi } from '@shared/ipc'
 import {
   composerAction,
   isSubmittable,
   matchesSlashCommand,
   slashCommandQuery,
-} from '../composer'
+} from 'hermes-app-common'
 import {
   fileIdentity,
   formatAttachmentSize,
   type PendingAttachment,
-} from '../attachments'
+} from 'hermes-app-common'
 import {
   AttachmentQueue,
   addAttachments,
   attachmentsAfterFailedSend,
   draftAfterFailedSend,
 } from '../composerAttachments'
-import { ComposerMetadata } from './ComposerMetadata'
-import { Button } from '@/components/ui/button'
-import { Label } from '@/components/ui/label'
+import { ComposerMetadata } from 'hermes-app-common'
+import { Button } from 'hermes-app-common'
+import { Label } from 'hermes-app-common'
 
 function carriesFiles(event: DragEvent<HTMLFormElement>): boolean {
   return event.dataTransfer.types.includes('Files')

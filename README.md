@@ -137,6 +137,29 @@ yggstack -useconffile <data>/ygg.conf \
 The config is composed on every start from `ygg.key`, the bundled public-peer
 snapshot, and `AdminListen: none`. `-autoconf` is never used.
 
+## Shared renderer
+
+The transport-neutral renderer lives in the library
+[`hermes-app-common`](https://github.com/Dima-Migunov/hermes-app-common): the
+protocol and stored-model types, attachment validation and bounds, transcript
+geometry, composer/model/answer helpers, theme and media hooks, the
+generative-UI registry, and the shared React components (`SessionList`,
+`CommandPalette`, `ModelPicker`, `ComposerMetadata`, `UserMessageRail`,
+`PromptQueue`, `AppearancePanel`, `CopyButton`, `ui/` primitives). This app
+keeps only its transport types (`ClientConfig`, `Identity`, the hello
+handshake), its screens, and its theme stylesheet.
+
+The dependency is pinned to a full commit and never to a branch. Bump it with:
+
+```bash
+npm install git+https://github.com/Dima-Migunov/hermes-app-common.git#<full commit id>
+```
+
+then run `npm test` and `npm run build` inside `hermes-ygg-builder`.
+`styles.css` scans the installed package through its `@source` line, and
+`main.tsx` hands the highlight.js stylesheet URLs to
+`registerHighlightStyles`.
+
 ## Protocol
 
 Protocol 1 uses one TCP connection per prompt, newline-delimited JSON frames,

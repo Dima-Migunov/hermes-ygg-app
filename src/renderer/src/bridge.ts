@@ -1,20 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { IpcApi, PromptResponse, PromptSubmission } from '@shared/ipc'
-import type {
-  AttachmentPayload,
-  AppNotice,
-  ClientConfig,
-  ConnectionStatus,
-  DownloadState,
-  ModelCatalog,
-  PromptEvent,
-  SessionDeletionResult,
-  SessionSnapshot,
-  SessionSummary,
-  SlashCommand,
-  UpdaterState,
-} from '@shared/protocol'
+import type { AttachmentPayload, AppNotice, ConnectionStatus, DownloadState, ModelCatalog, PromptEvent, SessionDeletionResult, SessionSnapshot, SessionSummary, SlashCommand, UpdaterState } from 'hermes-app-common'
+import type { ClientConfig } from '@shared/protocol'
 import {
   createAttachmentLadder,
   isSafeAttachmentName,
@@ -22,7 +10,7 @@ import {
   isValidAttachmentId,
   isValidAttachmentMime,
   isValidAttachmentSize,
-} from './attachments'
+} from 'hermes-app-common'
 
 const EVENTS = {
   promptEvent: 'prompt:event',

@@ -10,13 +10,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
-import type {
-  DownloadState,
-  StoredAttachment,
-  StoredFileRef,
-  StoredMessage,
-  ToolCall,
-} from '@shared/protocol'
+import type { DownloadState, StoredAttachment, StoredFileRef, StoredMessage, ToolCall } from 'hermes-app-common'
 import type { IpcApi } from '@shared/ipc'
 import {
   AuiConfig,
@@ -31,8 +25,8 @@ import {
   type ToolCallMessagePartProps,
   type ToolDefinition,
 } from '@assistant-ui/react'
-import { answerMessageSummary } from '../answerMessage'
-import { formatAttachmentSize } from '../attachments'
+import { answerMessageSummary } from 'hermes-app-common'
+import { formatAttachmentSize } from 'hermes-app-common'
 import {
   PREVIEW_MAX_BYTES,
   downloadPercent,
@@ -48,7 +42,7 @@ import {
   TOOLTIP_MAX_WIDTH_PX,
   placeTooltip,
   type TooltipPlacement,
-} from '../transcriptGeometry'
+} from 'hermes-app-common'
 import {
   TRUNCATED_ARGUMENTS_NOTE,
   describeToolCall,
@@ -59,8 +53,8 @@ import { buildAssistantContent } from '../threadMessageContent'
 import { attachmentPreviewCache, downloadPreviewCache } from '../previewCache'
 import { Markdown } from '../markdown'
 import { toAssistantStatus } from '../threadMessages'
-import { CopyButton } from './CopyButton'
-import { Button } from '@/components/ui/button'
+import { CopyButton } from 'hermes-app-common'
+import { Button } from 'hermes-app-common'
 
 interface MessageItemProps {
   message: StoredMessage

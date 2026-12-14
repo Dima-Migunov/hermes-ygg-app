@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import type { UpdaterState } from '@shared/protocol'
+import type { UpdaterState } from 'hermes-app-common'
 import { bridge } from '../bridge'
-import { Button } from '@/components/ui/button'
+import { Button } from 'hermes-app-common'
 
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message

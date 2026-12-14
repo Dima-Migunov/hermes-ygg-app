@@ -12,7 +12,7 @@ import {
   createActionRegistry,
   type GenerativeUILibrary,
 } from '@assistant-ui/generative-ui/react'
-import { generativeSchemaLibrary } from './generativeRegistry'
+import { generativeSchemaLibrary } from 'hermes-app-common'
 import { Markdown } from './markdown'
 import type { ToolDefinition } from '@assistant-ui/react'
 
