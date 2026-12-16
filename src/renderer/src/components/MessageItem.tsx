@@ -55,6 +55,7 @@ import { Markdown } from '../markdown'
 import { toAssistantStatus } from '../threadMessages'
 import { CopyButton } from 'hermes-app-common'
 import { Button } from 'hermes-app-common'
+import { StreamingIndicator } from 'hermes-app-common'
 
 interface MessageItemProps {
   message: StoredMessage
@@ -705,6 +706,14 @@ export const MessageItem = memo(function MessageItem({
     )
   }, [isUser, message, status])
 
+  const awaitingFirstContent =
+    !isUser &&
+    message.content.length === 0 &&
+    (message.toolCalls?.length ?? 0) === 0 &&
+    (message.files?.length ?? 0) === 0 &&
+    message.status === 'streaming' &&
+    !pendingUi
+
   return (
     <li className={`message message--${message.role}`} data-message-id={message.id}>
       <header className="message-header">
@@ -725,13 +734,8 @@ export const MessageItem = memo(function MessageItem({
         />
       ) : null}
 
-      {!isUser &&
-      message.content.length === 0 &&
-      (message.toolCalls?.length ?? 0) === 0 &&
-      (message.files?.length ?? 0) === 0 &&
-      message.status === 'streaming' &&
-      !pendingUi ? (
-        <p className="thinking">Assistant is responding…</p>
+      {awaitingFirstContent ? (
+        <StreamingIndicator />
       ) : isUser ? (
         displayContent.trim().length === 0 ? null : <MarkdownView text={displayContent} />
       ) : (
@@ -768,8 +772,8 @@ export const MessageItem = memo(function MessageItem({
         />
       ) : null}
 
-      {message.status === 'streaming' ? (
-        <span className="streaming-caret" aria-hidden="true" />
+      {message.status === 'streaming' && !awaitingFirstContent ? (
+        <StreamingIndicator />
       ) : null}
 
       {message.status === 'failed' ? (
