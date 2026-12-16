@@ -1,6 +1,6 @@
 [package]
 name = "hermes-ygg-app"
-version = "0.6.0"
+version = "0.6.1"
 description = "Desktop client for the Hermes Agent Yggdrasil channel"
 authors = ["Hermes Ygg App Contributors"]
 license = "MIT"
