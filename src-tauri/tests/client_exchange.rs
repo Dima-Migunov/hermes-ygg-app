@@ -333,6 +333,55 @@ async fn fetches_the_model_catalog_after_hello() {
 }
 
 #[tokio::test]
+async fn strips_mode_fields_unless_the_hello_advertises_model_modes() {
+    for (hello_features, expect_modes) in [
+        (r#"["models"]"#, false),
+        (r#"["models","model_modes"]"#, true),
+    ] {
+        let (listener, port) = bind().await;
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            send_challenge(&mut stream).await;
+            let (read, mut write) = stream.split();
+            let mut reader = BufReader::new(read);
+            let mut hello = String::new();
+            reader.read_line(&mut hello).await.expect("hello");
+            write
+                .write_all(
+                    format!(
+                        "{{\"type\":\"hello\",\"protocol\":1,\"features\":{hello_features}}}\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("server hello");
+            let mut request = String::new();
+            reader.read_line(&mut request).await.expect("models");
+            write
+                .write_all(
+                    b"{\"type\":\"models\",\"providers\":[{\"slug\":\"openai\",\"name\":\"OpenAI\",\"models\":[\"gpt-5.1\"],\"modes\":{\"gpt-5.1\":[\"instant\",\"thinking\"]},\"total_models\":1,\"is_current\":true}],\"current_model\":\"gpt-5.1\",\"current_provider\":\"openai\",\"current_mode\":\"thinking\"}\n",
+                )
+                .await
+                .expect("catalog");
+        });
+
+        let catalog = fetch_models(port, &identity(), "default")
+            .await
+            .expect("catalog");
+        if expect_modes {
+            assert_eq!(
+                catalog.providers[0].modes.as_ref().expect("modes")["gpt-5.1"],
+                vec!["instant", "thinking"]
+            );
+            assert_eq!(catalog.current_mode.as_deref(), Some("thinking"));
+        } else {
+            assert_eq!(catalog.providers[0].modes, None);
+            assert_eq!(catalog.current_mode, None);
+        }
+    }
+}
+
+#[tokio::test]
 async fn refuses_models_when_the_server_does_not_advertise_them() {
     let (listener, port) = bind().await;
     tokio::spawn(async move {

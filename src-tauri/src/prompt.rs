@@ -407,13 +407,15 @@ impl PromptCoordinator {
         Ok(response_request_id)
     }
 
-    /// Runs `/model <model> --provider <slug>` without touching the transcript
-    /// or prompt events, and returns the gateway's reply text on success.
+    /// Runs `/model <model> --provider <slug>` (with `--reasoning <mode>` when
+    /// a mode is chosen) without touching the transcript or prompt events, and
+    /// returns the gateway's reply text on success.
     pub async fn select_model(
         &self,
         session_id: &str,
         model: &str,
         provider: &str,
+        mode: Option<&str>,
     ) -> Result<String, AppError> {
         if self
             .busy
@@ -430,7 +432,7 @@ impl PromptCoordinator {
             return Err(crate::errors::connection_not_ready());
         };
 
-        let text = format!("/model {model} --provider {provider}");
+        let text = model_switch_text(model, provider, mode);
         let mut reply = String::new();
         let mut failure = None;
         let mut done = false;
@@ -560,6 +562,13 @@ impl PromptCoordinator {
     }
 }
 
+fn model_switch_text(model: &str, provider: &str, mode: Option<&str>) -> String {
+    match mode {
+        Some(mode) => format!("/model {model} --provider {provider} --reasoning {mode}"),
+        None => format!("/model {model} --provider {provider}"),
+    }
+}
+
 fn response_type_for(mode: &str) -> String {
     if mode == "render_spec" {
         "spec_validation".to_owned()
@@ -623,5 +632,17 @@ mod tests {
         matcher.push(call("two"));
         let matched = matcher.match_lines("💻 Running");
         assert_eq!(matched.len(), 1);
+    }
+
+    #[test]
+    fn builds_the_model_switch_command_with_and_without_a_mode() {
+        assert_eq!(
+            model_switch_text("gpt-5.1", "openai", None),
+            "/model gpt-5.1 --provider openai"
+        );
+        assert_eq!(
+            model_switch_text("gpt-5.1", "openai", Some("thinking")),
+            "/model gpt-5.1 --provider openai --reasoning thinking"
+        );
     }
 }

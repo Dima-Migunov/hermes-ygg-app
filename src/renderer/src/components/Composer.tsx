@@ -48,6 +48,7 @@ interface ComposerProps {
   readClipboardImage?: IpcApi['clipboardReadImage']
   model?: string | null
   modelProvider?: string | null
+  modelMode?: string | null
   modelSupported?: boolean
   modelDisabled?: boolean
   onOpenModelPicker?: () => void
@@ -76,6 +77,7 @@ export function Composer({
   readClipboardImage,
   model,
   modelProvider,
+  modelMode,
   modelSupported,
   modelDisabled,
   onOpenModelPicker,
@@ -584,6 +586,7 @@ export function Composer({
                 ? {
                     model: model ?? '',
                     provider: modelProvider ?? '',
+                    mode: modelMode ?? undefined,
                     disabled: disabled || Boolean(modelDisabled),
                     onOpen: onOpenModelPicker,
                   }

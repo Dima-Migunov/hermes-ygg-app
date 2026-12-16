@@ -31,7 +31,7 @@ export interface ChatController {
   trackPromptSend(sessionId: string, text: string): void
   openModelPicker(sessionId: string): Promise<void>
   closeModelPicker(): void
-  selectModel(sessionId: string, model: string, provider: string): Promise<void>
+  selectModel(sessionId: string, model: string, provider: string, mode?: string): Promise<void>
   startDownload(fileId: string): Promise<void>
   pauseDownload(fileId: string): Promise<void>
   resumeDownload(fileId: string): Promise<void>
@@ -283,7 +283,7 @@ export function useChatController(): ChatController {
   }, [])
 
   const selectModel = useCallback(
-    async (sessionId: string, model: string, provider: string): Promise<void> => {
+    async (sessionId: string, model: string, provider: string, mode?: string): Promise<void> => {
       const picker = stateRef.current.modelPicker
       if (picker.sessionId !== sessionId || picker.selecting) return
       // A picker close must not cancel a confirmed switch. Only a newer switch
@@ -291,7 +291,10 @@ export function useChatController(): ChatController {
       const sequence = ++modelSwitchSeq.current
       dispatch({ type: 'model/selecting', selecting: true })
       try {
-        const reply = await bridge.selectModel(sessionId, model, provider)
+        const reply =
+          mode === undefined
+            ? await bridge.selectModel(sessionId, model, provider)
+            : await bridge.selectModel(sessionId, model, provider, mode)
         if (sequence !== modelSwitchSeq.current) return
         const catalog = await bridge.modelsCatalog(sessionId)
         if (sequence !== modelSwitchSeq.current) return
@@ -299,7 +302,11 @@ export function useChatController(): ChatController {
           provider.length === 0 ||
           catalog.currentProvider.length === 0 ||
           catalog.currentProvider === provider
-        if (catalog.currentModel !== model || !providerMatches) {
+        const modeMatches =
+          mode === undefined ||
+          catalog.currentMode === undefined ||
+          catalog.currentMode === mode
+        if (catalog.currentModel !== model || !providerMatches || !modeMatches) {
           const message = reply.trim() || 'The gateway did not switch models.'
           dispatch({ type: 'model/picker-error', sessionId, message })
           dispatch({ type: 'notice/add', notice: { level: 'warning', message } })

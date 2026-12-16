@@ -312,7 +312,15 @@ pub async fn fetch_models_with(
             "The server did not return a model catalog in time.",
         )
         .await?;
-    parse_model_catalog(&catalog_line)
+    let mut catalog = parse_model_catalog(&catalog_line)?;
+    // Mode fields are licensed by the `model_modes` feature only.
+    if !hello.supports_model_modes() {
+        catalog.current_mode = None;
+        for provider in &mut catalog.providers {
+            provider.modes = None;
+        }
+    }
+    Ok(catalog)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

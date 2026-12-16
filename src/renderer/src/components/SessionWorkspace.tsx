@@ -369,6 +369,7 @@ export function SessionWorkspace({
           readClipboardImage={bridge.clipboardReadImage}
           model={modelCatalog?.currentModel}
           modelProvider={modelCatalog?.currentProvider}
+          modelMode={modelCatalog?.currentMode}
           modelSupported={!modelUnsupported}
           modelDisabled={generating || connection !== 'connected'}
           onOpenModelPicker={

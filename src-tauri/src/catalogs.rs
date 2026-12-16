@@ -121,6 +121,7 @@ mod tests {
             providers: Vec::new(),
             current_model: current.to_owned(),
             current_provider: "openai".to_owned(),
+            current_mode: None,
         }
     }
 
