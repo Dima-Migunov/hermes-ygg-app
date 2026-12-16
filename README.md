@@ -66,6 +66,10 @@ operator must allowlist the new one.
 - Android arm64 (API 24+) with an in-process Yggdrasil node; the APK is
   side-loaded, desktop platforms use the bundled `yggstack` sidecar.
 
+## Stopping a response
+
+Stopping a response closes the prompt's TCP connection and suppresses late frames from that request. The partial assistant message stays in the transcript with status `interrupted`, and no error is shown. Stopping also cancels the active Hermes turn on the server. The local session lock is released immediately, while the server briefly reserves the session's slot while cancellation settles. A prompt sent immediately after Stop, or a queued prompt that starts while the server is still busy, that the server rejects with `session_busy` is retried transparently by the client for about 6 seconds, so the follow-up starts once the server accepts it without showing a busy error.
+
 ## Development
 
 All builds and tests run in the project container; the host only needs Docker.
@@ -215,6 +219,7 @@ and the sidecar source notice. See [docs/release.md](docs/release.md).
 | Status stays disconnected | Check that a ticket is saved and that the Hermes channel is running. |
 | `The bundled yggstack executable is missing` | Reinstall the app; do not run from a partial build. |
 | Timeout | The server may be offline or unreachable over Yggdrasil; retry, then check `/ygg_info`. |
+| `session_busy` after stopping | The client retries transparently for about 6 seconds while the server cancels the stopped turn and briefly reserves the session slot; the local lock is already free. The error appears only if the server stays busy past the retry window; send the prompt again shortly. |
 | Corrupt key error | Restore `ygg.key` from backup, or remove it deliberately to create a new identity and allowlist the new key. |
 
 ## License
