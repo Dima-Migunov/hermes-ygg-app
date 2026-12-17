@@ -1,13 +1,17 @@
 import { useMemo, type WheelEvent } from 'react'
 import type { StoredMessage } from 'hermes-app-common'
+import {
+  Button,
+  EMPTY_PENDING_UI_IDS,
+  MessageItem,
+  UserMessageRail,
+  type DownloadMap,
+  type FileActions,
+} from 'hermes-app-common'
 import type { IpcApi } from '@shared/ipc'
-import { EMPTY_PENDING_UI_IDS, type DownloadMap, type FileActions } from '../fileDownloads'
 import { useTranscriptScroll } from '../useTranscriptScroll'
 import { useUserMessageRail } from '../useUserMessageRail'
 import type { ToolDefinition } from '@assistant-ui/react'
-import { MessageItem } from './MessageItem'
-import { UserMessageRail } from 'hermes-app-common'
-import { Button } from 'hermes-app-common'
 
 
 interface TranscriptProps {

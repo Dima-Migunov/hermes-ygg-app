@@ -1,5 +1,5 @@
 import { useRef } from 'react'
-import { MAX_CACHED_TRANSCRIPTS } from './state/chatReducer'
+import { MAX_CACHED_TRANSCRIPTS } from 'hermes-app-common'
 
 /**
  * Bounds the number of mounted session workspaces (MEM-1): the active session

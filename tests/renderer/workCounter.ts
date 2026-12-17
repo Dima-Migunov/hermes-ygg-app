@@ -1,4 +1,4 @@
-import { workCounters } from '@renderer/workCounters'
+import { workCounters } from 'hermes-app-common'
 
 export interface WorkCounts {
   contentBuilds: number

@@ -1,6 +1,5 @@
 import {
   Suspense,
-  createContext,
   createElement,
   lazy,
   useContext,
@@ -12,14 +11,14 @@ import {
   createActionRegistry,
   type GenerativeUILibrary,
 } from '@assistant-ui/generative-ui/react'
-import { generativeSchemaLibrary } from 'hermes-app-common'
-import { Markdown } from './markdown'
+import {
+  GenerativeUiAvailabilityContext,
+  Markdown,
+  generativeSchemaLibrary,
+} from 'hermes-app-common'
 import type { ToolDefinition } from '@assistant-ui/react'
 
 const LazySpecTool = lazy(() => import('./spec/SpecTool'))
-
-/** Tool call ids whose controls can still reach the active request. */
-export const GenerativeUiAvailabilityContext = createContext<ReadonlySet<string> | null>(null)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

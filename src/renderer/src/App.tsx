@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getVersion } from '@tauri-apps/api/app'
-import type { StoredMessage } from 'hermes-app-common'
+import type {
+  FileActions,
+  PendingAttachment,
+  PreservedComposerDraft,
+  StoredMessage,
+} from 'hermes-app-common'
 import { CommandPalette } from 'hermes-app-common'
 import { ModelPicker } from 'hermes-app-common'
+import { useChatController } from 'hermes-app-common'
 import { SettingsPage } from './components/SettingsPage'
 import { SessionWorkspace } from './components/SessionWorkspace'
 import { Sidebar } from './components/Sidebar'
@@ -10,14 +16,10 @@ import { UpdateNotice } from './components/UpdateNotice'
 import { Button } from 'hermes-app-common'
 import { formatWindowTitle } from './connection'
 import { bridge } from './bridge'
-import type { FileActions } from './fileDownloads'
 import { isMobileRuntime } from './runtime'
-import { useChatController } from './useChatController'
 import { useMediaQuery } from 'hermes-app-common'
 import { useSidebarState } from 'hermes-app-common'
 import { useVisitedSessions } from './useVisitedSessions'
-import type { PreservedComposerDraft } from './state/chatReducer'
-import type { PendingAttachment } from 'hermes-app-common'
 
 type ActiveView = 'chat' | 'settings'
 type FocusTarget = 'toggle' | 'composer' | 'settings'
@@ -26,7 +28,7 @@ const COMPACT_BREAKPOINT = '(max-width: 720px)'
 const NO_MESSAGES: StoredMessage[] = []
 
 export default function App() {
-  const chat = useChatController()
+  const chat = useChatController(bridge)
   const { state } = chat
   const {
     startDownload,

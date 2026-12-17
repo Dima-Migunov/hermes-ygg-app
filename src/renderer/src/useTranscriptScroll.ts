@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import type { StoredMessage } from 'hermes-app-common'
-import { workCounters } from './workCounters'
+import { workCounters } from 'hermes-app-common'
 import { MESSAGE_TOP_INSET_PX, messageScrollDestination } from 'hermes-app-common'
 
 export const FOLLOW_THRESHOLD_PX = 48

@@ -8,10 +8,12 @@ import type { IpcApi } from '@shared/ipc'
 import type { PromptEvent, StoredMessage } from 'hermes-app-common'
 import { describe, expect, it, vi } from 'vitest'
 import { createChatModelAdapter } from '@renderer/chatModelAdapter'
-import { chatReducer, initialChatState, type ChatState } from '@renderer/state/chatReducer'
+import { chatReducer, createInitialChatState, type ChatState } from 'hermes-app-common'
 import { readWorkCounts, resetWorkCounts } from './workCounter'
 
 type PromptBridge = Pick<IpcApi, 'sendPrompt' | 'cancelPrompt' | 'onPromptEvent'>
+
+const initialChatState = createInitialChatState()
 
 const DELTAS = 400
 const TOOL_CALLS = 5
