@@ -8,18 +8,21 @@ import type {
 } from 'hermes-app-common'
 import { CommandPalette } from 'hermes-app-common'
 import { ModelPicker } from 'hermes-app-common'
+import { SessionWorkspace } from 'hermes-app-common'
+import { Sidebar } from 'hermes-app-common'
+import { UpdateNotice } from 'hermes-app-common'
 import { useChatController } from 'hermes-app-common'
-import { SettingsPage } from './components/SettingsPage'
-import { SessionWorkspace } from './components/SessionWorkspace'
-import { Sidebar } from './components/Sidebar'
-import { UpdateNotice } from './components/UpdateNotice'
+import { useVisitedSessions } from 'hermes-app-common'
+import { SettingsScreen } from './components/SettingsScreen'
 import { Button } from 'hermes-app-common'
 import { formatWindowTitle } from './connection'
 import { bridge } from './bridge'
 import { isMobileRuntime } from './runtime'
 import { useMediaQuery } from 'hermes-app-common'
 import { useSidebarState } from 'hermes-app-common'
-import { useVisitedSessions } from './useVisitedSessions'
+import { updaterPort, workspacePort } from './ports'
+
+const APP_NAME = 'Hermes Agent Ygg'
 
 type ActiveView = 'chat' | 'settings'
 type FocusTarget = 'toggle' | 'composer' | 'settings'
@@ -258,6 +261,7 @@ export default function App() {
   return (
     <div className={`app${compact ? ' app--compact' : ''}`}>
       <Sidebar
+        appName={APP_NAME}
         expanded={sidebar.expanded}
         compact={compact}
         sessions={state.sessions}
@@ -278,7 +282,7 @@ export default function App() {
 
       <main className="workspace" inert={compact && sidebar.expanded}>
         <div className="notices" hidden={activeView !== 'chat'}>
-          <UpdateNotice />
+          <UpdateNotice updater={updaterPort} />
           {state.notices.map((notice) => (
             <div key={notice.id} className={`notice notice--${notice.level}`} role="status">
               <span>{notice.message}</span>
@@ -301,6 +305,7 @@ export default function App() {
             active={activeView === 'chat' && sessionId === state.activeSessionId}
             connection={state.connection.state}
             history={state.transcripts[sessionId] ?? NO_MESSAGES}
+            port={workspacePort}
             inputRef={sessionId === state.activeSessionId ? composerInputRef : undefined}
             onWorkingChange={handleWorkingChange}
             onPromptSend={chat.trackPromptSend}
@@ -313,14 +318,12 @@ export default function App() {
             preservedDraft={state.composerPresence[sessionId]?.draft}
             preservedAttachments={state.composerPresence[sessionId]?.attachments}
             preservedQueue={state.composerPresence[sessionId]?.queued}
-            onPreserve={(draft, attachments, queued) =>
-              handlePreserve(sessionId, draft, attachments, queued)
-            }
+            onPreserve={handlePreserve}
           />
         ))}
 
         {activeView === 'settings' ? (
-          <SettingsPage
+          <SettingsScreen
             identity={state.identity}
             config={state.config}
             status={state.connection}
