@@ -29,7 +29,7 @@ fn current_status(inner: &Inner) -> ConnectionStatus {
     if let Some(rtt_ms) = inner.rtt_ms {
         ConnectionStatus::connected_with_rtt(rtt_ms)
     } else if inner.local_port.is_some() {
-        ConnectionStatus::connected()
+        ConnectionStatus::connecting()
     } else {
         ConnectionStatus::disconnected()
     }
@@ -60,6 +60,8 @@ pub struct SidecarManager {
     backoff_initial: Duration,
     backoff_max: Duration,
     ready_timeout: Duration,
+    probe_interval: Duration,
+    probe_timeout: Duration,
     shutting_down: AtomicBool,
 }
 
@@ -116,6 +118,8 @@ impl SidecarManager {
             backoff_initial: Duration::from_millis(500),
             backoff_max: Duration::from_secs(30),
             ready_timeout: Duration::from_secs(10),
+            probe_interval: Duration::from_secs(30),
+            probe_timeout: Duration::from_secs(5),
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -135,6 +139,13 @@ impl SidecarManager {
 
     pub fn with_verifier(mut self, verifier: BinaryVerifier) -> Self {
         self.verifier = verifier;
+        self
+    }
+
+    /// Shortens the monitor's healthy probe interval and probe budget for tests.
+    pub fn with_probe_timing(mut self, probe_interval: Duration, probe_timeout: Duration) -> Self {
+        self.probe_interval = probe_interval;
+        self.probe_timeout = probe_timeout;
         self
     }
 
@@ -174,11 +185,19 @@ impl SidecarManager {
         )
         .await
         {
-            let mut inner = self.inner.lock().await;
-            if inner.local_port == Some(port) {
-                inner.rtt_ms = Some(info.rtt_ms);
-                inner.capabilities = info.capabilities;
-                inner.capabilities_probed = true;
+            let promoted = {
+                let mut inner = self.inner.lock().await;
+                if inner.local_port == Some(port) {
+                    inner.rtt_ms = Some(info.rtt_ms);
+                    inner.capabilities = info.capabilities;
+                    inner.capabilities_probed = true;
+                    Some(info.rtt_ms)
+                } else {
+                    None
+                }
+            };
+            if let Some(rtt_ms) = promoted {
+                self.emit(ConnectionStatus::connected_with_rtt(rtt_ms));
             }
         }
         self.inner.lock().await.capabilities
@@ -187,6 +206,16 @@ impl SidecarManager {
     /// (Re)starts one sidecar process, optionally adding the local TCP mapping.
     pub async fn start(&self, ticket: Option<Ticket>) -> Result<ConnectionStatus, AppError> {
         self.shutting_down.store(false, Ordering::SeqCst);
+        // The previous child and mapping are about to be replaced, so drop its
+        // verified state before cleanup can block the status for seconds.
+        {
+            let mut inner = self.inner.lock().await;
+            inner.rtt_ms = None;
+            inner.capabilities = crate::protocol::Capabilities::default();
+            inner.capabilities_probed = false;
+        }
+        self.emit(ConnectionStatus::connecting());
+
         // A crash or force-quit can leave the previous node alive; two nodes
         // with one key break the mesh route, so the new run starts clean.
         #[cfg(all(unix, not(target_os = "android")))]
@@ -205,7 +234,6 @@ impl SidecarManager {
             let NodeBackend::Process(binary) = &self.backend;
             (self.verifier)(binary)?;
         }
-        self.emit(ConnectionStatus::connecting());
 
         // The lock is released before waiting: `status()` and `local_port()`
         // must answer during a connect attempt instead of blocking for it.
@@ -213,6 +241,9 @@ impl SidecarManager {
             let mut inner = self.inner.lock().await;
             stop_child(&mut inner).await;
             inner.local_port = None;
+            inner.rtt_ms = None;
+            inner.capabilities = crate::protocol::Capabilities::default();
+            inner.capabilities_probed = false;
             inner.attempt += 1;
             let attempt = inner.attempt;
             inner.ticket = ticket.clone();
@@ -301,10 +332,14 @@ impl SidecarManager {
                     ConnectionStatus::connected_with_rtt(info.rtt_ms)
                 }
                 Err(_) => {
-                    inner.rtt_ms = None;
-                    inner.capabilities = crate::protocol::Capabilities::default();
-                    inner.capabilities_probed = false;
-                    ConnectionStatus::connected()
+                    // The local mapping accepts TCP before the remote agent
+                    // answers. Keep the child and port for monitor retries,
+                    // but never report a verified connection without a hello.
+                    if inner.rtt_ms.is_none() {
+                        inner.capabilities = crate::protocol::Capabilities::default();
+                        inner.capabilities_probed = false;
+                    }
+                    current_status(&inner)
                 }
             };
             drop(inner);
@@ -376,7 +411,7 @@ impl SidecarManager {
         }
     }
 
-    /// Restarts a crashed child and retries the handshake probe until an RTT is known.
+    /// Restarts a crashed child and verifies the mapping with signed hello probes.
     pub async fn monitor(self: Arc<Self>) {
         let mut next_probe = tokio::time::Instant::now();
         let mut probe_backoff = Duration::from_secs(2);
@@ -387,43 +422,74 @@ impl SidecarManager {
             }
 
             if tokio::time::Instant::now() >= next_probe {
-                let port = {
+                let target = {
                     let inner = self.inner.lock().await;
-                    inner.local_port.filter(|_| inner.rtt_ms.is_none())
+                    inner.local_port.map(|port| (port, inner.rtt_ms))
                 };
-                if let Some(port) = port {
+                let mut healthy_interval = false;
+                if let Some((port, previous_rtt)) = target {
                     // A cold Yggdrasil route often misses the 2 s start-up probe;
-                    // keep probing so the status shows the handshake RTT.
-                    if let Ok(info) = crate::client::probe_handshake(
+                    // keep probing so the status shows only a verified handshake.
+                    match crate::client::probe_handshake(
                         port,
                         &self.identity,
                         crate::client::ExchangeTimeouts {
-                            handshake: Duration::from_secs(5),
-                            turn: Duration::from_secs(5),
+                            handshake: self.probe_timeout,
+                            turn: self.probe_timeout,
                         },
                     )
                     .await
                     {
-                        let updated = {
-                            let mut inner = self.inner.lock().await;
-                            if inner.local_port == Some(port) && inner.rtt_ms.is_none() {
-                                inner.rtt_ms = Some(info.rtt_ms);
-                                inner.capabilities = info.capabilities;
-                                inner.capabilities_probed = true;
-                                true
-                            } else {
-                                false
+                        Ok(info) => {
+                            let applied = {
+                                let mut inner = self.inner.lock().await;
+                                if inner.local_port == Some(port) {
+                                    inner.rtt_ms = Some(info.rtt_ms);
+                                    inner.capabilities = info.capabilities;
+                                    inner.capabilities_probed = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if applied {
+                                probe_backoff = Duration::from_secs(2);
+                                healthy_interval = true;
+                                self.emit(ConnectionStatus::connected_with_rtt(info.rtt_ms));
                             }
-                        };
-                        if updated {
-                            probe_backoff = Duration::from_secs(2);
-                            self.emit(ConnectionStatus::connected_with_rtt(info.rtt_ms));
                         }
-                    } else {
-                        probe_backoff = (probe_backoff * 2).min(Duration::from_secs(30));
+                        Err(_) => {
+                            let demoted = {
+                                let mut inner = self.inner.lock().await;
+                                if inner.local_port == Some(port) && inner.rtt_ms == previous_rtt {
+                                    if inner.rtt_ms.is_some() {
+                                        inner.rtt_ms = None;
+                                        inner.capabilities =
+                                            crate::protocol::Capabilities::default();
+                                        inner.capabilities_probed = false;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if demoted {
+                                probe_backoff = Duration::from_secs(2);
+                                self.emit(ConnectionStatus::connecting());
+                            } else {
+                                probe_backoff = (probe_backoff * 2).min(Duration::from_secs(30));
+                            }
+                        }
                     }
                 }
-                next_probe = tokio::time::Instant::now() + probe_backoff;
+                next_probe = tokio::time::Instant::now()
+                    + if healthy_interval {
+                        self.probe_interval
+                    } else {
+                        probe_backoff
+                    };
             }
 
             let (exited, backoff) = {

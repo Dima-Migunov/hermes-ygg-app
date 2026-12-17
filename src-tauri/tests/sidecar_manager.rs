@@ -9,7 +9,7 @@ use hermes_ygg_app_lib::sidecar::manager::{SidecarManager, StatusCallback};
 use hermes_ygg_app_lib::storage::atomic_file;
 use hermes_ygg_app_lib::ticket;
 
-/// The two tests inject `YGG_STUB_*` process-wide, so they must not overlap.
+/// Tests that inject `YGG_STUB_*` process-wide must not overlap.
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const ZERO_KEY: &str = "00000000000000000000000000000000000000000000000000000000000000003b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
@@ -306,8 +306,7 @@ async fn a_monitor_restart_keeps_the_ticket_saved_while_it_waits() {
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // The operator saves a ticket during that backoff: the mapped child starts
-    // and `start` spends up to the 2 s probe budget on the stub that never
-    // answers the handshake.
+    // and `start` probes the stub handshake.
     let started = {
         let manager = Arc::clone(&manager);
         tokio::spawn(async move {
@@ -339,4 +338,256 @@ async fn a_monitor_restart_keeps_the_ticket_saved_while_it_waits() {
     manager.shutdown().await;
     monitor.abort();
     std::env::remove_var("YGG_STUB_ARGS");
+}
+
+async fn wait_for_state(manager: &SidecarManager, expected: ConnectionState) -> ConnectionStatus {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = manager.status().await;
+        if status.state == expected {
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "status stayed {:?}, expected {:?}",
+            status,
+            expected
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// A local mapping that accepts TCP without answering the challenge is not a
+/// usable agent connection: the status must not claim Connected.
+#[tokio::test]
+async fn a_silent_mapping_is_not_reported_connected() {
+    let _serial = ENV_LOCK.lock().await;
+    let stub = env!("CARGO_BIN_EXE_yggstack-stub");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let identity = Identity::from_key_hex(ZERO_KEY).expect("identity");
+    atomic_file::write_private(
+        &dir.path().join("ygg.key"),
+        format!("{ZERO_KEY}\n").as_bytes(),
+    )
+    .expect("key");
+
+    std::env::set_var("YGG_STUB_SILENT_ACCEPTS", "1000");
+    let manager = Arc::new(
+        SidecarManager::new(
+            stub,
+            identity,
+            dir.path(),
+            Arc::new(|_: ConnectionStatus| {}),
+        )
+        .expect("manager")
+        .with_verifier(Arc::new(
+            |_: &std::path::Path| -> Result<(), hermes_ygg_app_lib::errors::AppError> { Ok(()) },
+        ))
+        .with_timing(
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+        ),
+    );
+
+    let status = manager
+        .start(Some(ticket::parse(TICKET).expect("ticket")))
+        .await
+        .expect("mapped start");
+    std::env::remove_var("YGG_STUB_SILENT_ACCEPTS");
+
+    assert_eq!(status.state, ConnectionState::Connecting);
+    assert_eq!(status.rtt_ms, None);
+    let current = manager.status().await;
+    assert_eq!(current.state, ConnectionState::Connecting);
+    assert_eq!(current.rtt_ms, None);
+    assert!(
+        manager.local_port().await.is_some(),
+        "the silent mapping must stay available for retries"
+    );
+    manager.shutdown().await;
+}
+
+/// Once the agent answers the challenge, the monitor promotes the same
+/// mapping to Connected with the measured handshake RTT.
+#[tokio::test]
+async fn a_silent_start_promotes_when_the_monitor_handshake_answers() {
+    let _serial = ENV_LOCK.lock().await;
+    let stub = env!("CARGO_BIN_EXE_yggstack-stub");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let identity = Identity::from_key_hex(ZERO_KEY).expect("identity");
+    atomic_file::write_private(
+        &dir.path().join("ygg.key"),
+        format!("{ZERO_KEY}\n").as_bytes(),
+    )
+    .expect("key");
+
+    // Accept 1 is the readiness TCP check and accept 2 is `start`'s probe.
+    std::env::set_var("YGG_STUB_SILENT_ACCEPTS", "2");
+    let manager = Arc::new(
+        SidecarManager::new(
+            stub,
+            identity,
+            dir.path(),
+            Arc::new(|_: ConnectionStatus| {}),
+        )
+        .expect("manager")
+        .with_verifier(Arc::new(
+            |_: &std::path::Path| -> Result<(), hermes_ygg_app_lib::errors::AppError> { Ok(()) },
+        ))
+        .with_timing(
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+        ),
+    );
+
+    let status = manager
+        .start(Some(ticket::parse(TICKET).expect("ticket")))
+        .await
+        .expect("mapped start");
+    std::env::remove_var("YGG_STUB_SILENT_ACCEPTS");
+    assert_eq!(status.state, ConnectionState::Connecting);
+
+    let monitor = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move { manager.monitor().await })
+    };
+    let connected = wait_for_state(&manager, ConnectionState::Connected).await;
+    assert!(connected.rtt_ms.is_some(), "connected must carry an RTT");
+    assert!(manager.local_port().await.is_some());
+
+    manager.shutdown().await;
+    monitor.abort();
+}
+
+/// Periodic health probing catches an agent that stopped answering and drops
+/// the stale Connected status and RTT until the handshake works again.
+#[tokio::test]
+async fn a_periodic_probe_failure_leaves_a_connected_status() {
+    let _serial = ENV_LOCK.lock().await;
+    let stub = env!("CARGO_BIN_EXE_yggstack-stub");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let identity = Identity::from_key_hex(ZERO_KEY).expect("identity");
+    atomic_file::write_private(
+        &dir.path().join("ygg.key"),
+        format!("{ZERO_KEY}\n").as_bytes(),
+    )
+    .expect("key");
+
+    // Readiness and the start-up probe are answered; later probes are silent.
+    std::env::set_var("YGG_STUB_SILENT_AFTER", "2");
+    let manager = Arc::new(
+        SidecarManager::new(
+            stub,
+            identity,
+            dir.path(),
+            Arc::new(|_: ConnectionStatus| {}),
+        )
+        .expect("manager")
+        .with_verifier(Arc::new(
+            |_: &std::path::Path| -> Result<(), hermes_ygg_app_lib::errors::AppError> { Ok(()) },
+        ))
+        .with_timing(
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+        )
+        .with_probe_timing(Duration::from_millis(80), Duration::from_millis(120)),
+    );
+
+    let status = manager
+        .start(Some(ticket::parse(TICKET).expect("ticket")))
+        .await
+        .expect("mapped start");
+    std::env::remove_var("YGG_STUB_SILENT_AFTER");
+    assert_eq!(status.state, ConnectionState::Connected);
+    assert!(status.rtt_ms.is_some());
+
+    let monitor = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move { manager.monitor().await })
+    };
+    let demoted = wait_for_state(&manager, ConnectionState::Connecting).await;
+    assert_eq!(demoted.rtt_ms, None);
+    assert!(manager.local_port().await.is_some());
+
+    manager.shutdown().await;
+    monitor.abort();
+}
+
+/// Replacing the sidecar drops the old mapping: the previous connection's
+/// RTT must not leak into the new attempt's status.
+#[tokio::test]
+async fn a_restart_clears_the_previous_connections_rtt() {
+    let _serial = ENV_LOCK.lock().await;
+    let stub = env!("CARGO_BIN_EXE_yggstack-stub");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let identity = Identity::from_key_hex(ZERO_KEY).expect("identity");
+    atomic_file::write_private(
+        &dir.path().join("ygg.key"),
+        format!("{ZERO_KEY}\n").as_bytes(),
+    )
+    .expect("key");
+
+    let manager = Arc::new(
+        SidecarManager::new(
+            stub,
+            identity,
+            dir.path(),
+            Arc::new(|_: ConnectionStatus| {}),
+        )
+        .expect("manager")
+        .with_verifier(Arc::new(
+            |_: &std::path::Path| -> Result<(), hermes_ygg_app_lib::errors::AppError> { Ok(()) },
+        ))
+        .with_timing(
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+        ),
+    );
+
+    let connected = manager
+        .start(Some(ticket::parse(TICKET).expect("ticket")))
+        .await
+        .expect("first start");
+    assert_eq!(connected.state, ConnectionState::Connected);
+    assert!(connected.rtt_ms.is_some());
+
+    std::env::set_var("YGG_STUB_SILENT_ACCEPTS", "2");
+    let restarting = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move {
+            manager
+                .start(Some(ticket::parse(TICKET).expect("ticket")))
+                .await
+        })
+    };
+    // The previous RTT must clear while the new start-up probe is still
+    // waiting, not only once that probe finishes.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+    let mut cleared_during_start = false;
+    while tokio::time::Instant::now() < deadline {
+        let status = manager.status().await;
+        if status.state == ConnectionState::Connecting && status.rtt_ms.is_none() {
+            cleared_during_start = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let restarted = restarting
+        .await
+        .expect("restart task")
+        .expect("mapped restart");
+    std::env::remove_var("YGG_STUB_SILENT_ACCEPTS");
+    assert!(
+        cleared_during_start,
+        "restart kept the previous connection status while the probe waited"
+    );
+    assert_eq!(restarted.state, ConnectionState::Connecting);
+    assert_eq!(restarted.rtt_ms, None);
+
+    manager.shutdown().await;
 }

@@ -2,9 +2,30 @@
 
 use std::io::Write;
 
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
 const ZERO_KEY: &str = "00000000000000000000000000000000000000000000000000000000000000003b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
 const ZERO_PUBLIC: &str = "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
 const ZERO_ADDRESS: &str = "202:24ae:c219:8a4a:de94:eae2:b97e:ac87";
+
+async fn answer_handshake(mut socket: tokio::net::TcpStream) {
+    const CHALLENGE: &str = concat!(
+        "{\"type\":\"challenge\",\"protocol\":1,\"nonce\":\"",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "\"}\n"
+    );
+    if socket.write_all(CHALLENGE.as_bytes()).await.is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(socket);
+    let mut hello = String::new();
+    match reader.read_line(&mut hello).await {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+    let hello = "{\"type\":\"hello\",\"protocol\":1,\"features\":[]}\n";
+    let _ = reader.get_mut().write_all(hello.as_bytes()).await;
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -66,8 +87,32 @@ async fn main() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .expect("bind the local mapping");
+        let silent_first = std::env::var("YGG_STUB_SILENT_ACCEPTS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let silent_after = std::env::var("YGG_STUB_SILENT_AFTER")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
+        let mut accepted: u64 = 0;
         loop {
-            let _ = listener.accept().await;
+            let Ok((socket, _)) = listener.accept().await else {
+                continue;
+            };
+            accepted += 1;
+            let silent =
+                accepted <= silent_first || silent_after.is_some_and(|limit| accepted > limit);
+            if silent {
+                // Hold the connection open without answering the challenge.
+                tokio::spawn(async move {
+                    let _held = socket;
+                    tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
+                });
+                continue;
+            }
+            tokio::spawn(async move {
+                answer_handshake(socket).await;
+            });
         }
     }
 
