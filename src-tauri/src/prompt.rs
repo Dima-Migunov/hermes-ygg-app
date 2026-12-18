@@ -347,6 +347,7 @@ impl PromptCoordinator {
                             name: offer.name.clone(),
                             mime: offer.mime.clone(),
                             size: offer.size,
+                            preview: offer.preview.clone(),
                         };
                         let _ = sessions_for_callback.append_file_ref(
                             &session_for_callback,
@@ -362,6 +363,7 @@ impl PromptCoordinator {
                             name: offer.name,
                             mime: offer.mime,
                             size: offer.size,
+                            preview: offer.preview,
                         });
                     }
                     ServerFrame::Unknown => {}

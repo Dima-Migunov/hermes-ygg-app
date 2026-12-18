@@ -75,6 +75,8 @@ pub enum PromptEvent {
         name: String,
         mime: String,
         size: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
     },
     Done {
         request_id: String,
@@ -243,6 +245,7 @@ mod tests {
                 name: "a.txt".to_owned(),
                 mime: "text/plain".to_owned(),
                 size: 3,
+                preview: Some("/9j/AA==".to_owned()),
             })
             .expect("file"),
             json!({
@@ -253,9 +256,22 @@ mod tests {
                 "toolCallId": "",
                 "name": "a.txt",
                 "mime": "text/plain",
-                "size": 3
+                "size": 3,
+                "preview": "/9j/AA=="
             })
         );
+        let without_preview = serde_json::to_value(PromptEvent::FileRef {
+            request_id: "r2".to_owned(),
+            session_id: "s2".to_owned(),
+            id: "f2".to_owned(),
+            tool_call_id: String::new(),
+            name: "b.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            size: 4,
+            preview: None,
+        })
+        .expect("file without preview");
+        assert!(without_preview.get("preview").is_none());
     }
 
     #[test]

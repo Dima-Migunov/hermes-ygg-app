@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
-import { type UiResponseFrame, type ServerFrame, type UiResponseType, type UiToolDisplay, type UiToolMetadata, type UiToolMode } from 'hermes-app-common'
+import { type PromptEvent, type UiResponseFrame, type ServerFrame, type UiResponseType, type UiToolDisplay, type UiToolMetadata, type UiToolMode } from 'hermes-app-common'
 import { type ClientConfig, type Identity } from '@shared/protocol'
 
 describe('shared protocol types', () => {
@@ -68,5 +68,34 @@ describe('shared protocol types', () => {
       payload: { value: 'yes' },
     }
     expect(answer.response_type).toBe('answer')
+  })
+
+  it('allows a bounded preview on file_ref prompt events', () => {
+    const event: PromptEvent = {
+      requestId: 'request-1',
+      type: 'file_ref',
+      sessionId: 'session-a',
+      id: 'file-1',
+      toolCallId: 'call-1',
+      name: 'photo.png',
+      mime: 'image/png',
+      size: 2048,
+      preview: '/9j/AA==',
+    }
+    expect(event.type).toBe('file_ref')
+    if (event.type === 'file_ref') expect(event.preview).toBe('/9j/AA==')
+
+    const legacy: PromptEvent = {
+      requestId: 'request-2',
+      type: 'file_ref',
+      sessionId: 'session-a',
+      id: 'file-2',
+      toolCallId: 'call-2',
+      name: 'report.txt',
+      mime: 'text/plain',
+      size: 11,
+    }
+    expect(legacy.type).toBe('file_ref')
+    if (legacy.type === 'file_ref') expect(legacy.preview).toBeUndefined()
   })
 })

@@ -783,6 +783,7 @@ fn offer(content: &[u8]) -> hermes_ygg_app_lib::protocol::FileRef {
         mime: "text/plain".to_owned(),
         size: content.len() as u64,
         sha256: Some(digest),
+        preview: None,
     }
 }
 

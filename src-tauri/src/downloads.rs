@@ -540,6 +540,7 @@ mod tests {
             mime: "text/plain".to_owned(),
             size: 11,
             sha256: None,
+            preview: None,
         }
     }
 

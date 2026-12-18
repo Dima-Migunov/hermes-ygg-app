@@ -74,6 +74,22 @@ pub struct StoredFileRef {
     pub name: String,
     pub mime: String,
     pub size: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_file_preview"
+    )]
+    pub preview: Option<String>,
+}
+
+fn deserialize_file_preview<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|raw| raw.as_str().map(str::to_owned))
+        .filter(|preview| crate::protocol::valid_file_ref_preview(preview)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,8 +621,15 @@ impl SessionStore {
         &self,
         session_id: &str,
         message_id: &str,
-        file: StoredFileRef,
+        mut file: StoredFileRef,
     ) -> Result<(), AppError> {
+        if file
+            .preview
+            .as_deref()
+            .is_some_and(|preview| !crate::protocol::valid_file_ref_preview(preview))
+        {
+            file.preview = None;
+        }
         self.update_message(session_id, message_id, |message| {
             let files = message.files.get_or_insert_with(Vec::new);
             if files.len() >= 100 || files.iter().any(|entry| entry.id == file.id) {
@@ -1017,6 +1040,105 @@ mod tests {
         assert_eq!(snapshot.messages.len(), 2);
         assert_eq!(snapshot.messages[1].content, "Hi there");
         assert_eq!(snapshot.messages[1].status, MessageStatus::Complete);
+    }
+
+    #[test]
+    fn persists_file_ref_previews_and_drops_invalid_stored_previews() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = SessionStore::new(dir.path());
+        store.initialize().expect("init");
+        let session = store.create().expect("create");
+        let assistant = store
+            .begin_assistant_message(&session.id)
+            .expect("assistant");
+        let valid = "/9j/AA==".to_owned();
+        store
+            .append_file_ref(
+                &session.id,
+                &assistant.id,
+                StoredFileRef {
+                    id: "file-1".to_owned(),
+                    tool_call_id: String::new(),
+                    name: "photo.png".to_owned(),
+                    mime: "image/png".to_owned(),
+                    size: 4096,
+                    preview: Some(valid.clone()),
+                },
+            )
+            .expect("file ref");
+        store
+            .append_file_ref(
+                &session.id,
+                &assistant.id,
+                StoredFileRef {
+                    id: "file-invalid-append".to_owned(),
+                    tool_call_id: String::new(),
+                    name: "bad.png".to_owned(),
+                    mime: "image/png".to_owned(),
+                    size: 1024,
+                    preview: Some("not base64!".to_owned()),
+                },
+            )
+            .expect("invalid preview append");
+        let snapshot = store.get(&session.id).expect("snapshot");
+        let files = snapshot.messages[0].files.as_ref().expect("files");
+        assert_eq!(files[0].preview.as_deref(), Some(valid.as_str()));
+        assert_eq!(files[1].preview, None);
+
+        let restarted = SessionStore::new(dir.path());
+        restarted.initialize().expect("reload");
+        let snapshot = restarted.get(&session.id).expect("reloaded");
+        let files = snapshot.messages[0].files.as_ref().expect("files");
+        assert_eq!(files[0].preview.as_deref(), Some(valid.as_str()));
+        assert_eq!(files[1].preview, None);
+
+        let path = session_path(dir.path(), &session.id);
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&atomic_file::read_private(&path).expect("read")).expect("json");
+        let stored_files = raw["messages"][0]["files"].as_array_mut().expect("files");
+        stored_files.truncate(1);
+        stored_files[0]["preview"] = serde_json::json!("not base64!");
+        stored_files.push(serde_json::json!({
+            "id": "file-2",
+            "toolCallId": "",
+            "name": "legacy.jpg",
+            "mime": "image/jpeg",
+            "size": 2048,
+        }));
+        stored_files.push(serde_json::json!({
+            "id": "file-3",
+            "toolCallId": "",
+            "name": "typed.png",
+            "mime": "image/png",
+            "size": 1024,
+            "preview": 7,
+        }));
+        stored_files.push(serde_json::json!({
+            "id": "file-4",
+            "toolCallId": "",
+            "name": "valid.jpg",
+            "mime": "image/jpeg",
+            "size": 1024,
+            "preview": "/9j/AA==",
+        }));
+        atomic_file::write_private(&path, &serde_json::to_vec(&raw).expect("encode"))
+            .expect("write");
+
+        let reloaded = SessionStore::new(dir.path());
+        reloaded.initialize().expect("reload edited");
+        let snapshot = reloaded.get(&session.id).expect("reloaded edited");
+        let files = snapshot.messages[0].files.as_ref().expect("files");
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["file-1", "file-2", "file-3", "file-4"]
+        );
+        assert!(files[0].preview.is_none());
+        assert!(files[1].preview.is_none());
+        assert!(files[2].preview.is_none());
+        assert_eq!(files[3].preview.as_deref(), Some("/9j/AA=="));
     }
 
     #[test]

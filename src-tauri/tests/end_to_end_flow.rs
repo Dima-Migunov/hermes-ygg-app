@@ -258,6 +258,7 @@ async fn runs_the_full_flow_and_persists_matching_history() {
                             name: file.name.clone(),
                             mime: file.mime.clone(),
                             size: file.size,
+                            preview: file.preview.clone(),
                         },
                     );
                 }

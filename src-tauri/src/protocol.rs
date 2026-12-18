@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -63,6 +64,7 @@ pub const FILE_DATA_CHUNK_BYTES: usize = 36 * 1024;
 pub const MAX_FILE_OFFER_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 pub const MAX_FILE_NAME_CHARS: usize = 255;
 pub const MAX_FILE_MIME_CHARS: usize = 255;
+pub const MAX_FILE_PREVIEW_CHARS: usize = 32768;
 
 pub const UI_TOOL_MODES: [&str; 3] = ["present", "prompt_user", "render_spec"];
 pub const UI_RESPONSE_TYPES: [&str; 2] = ["answer", "spec_validation"];
@@ -462,6 +464,8 @@ pub struct FileRef {
     pub mime: String,
     pub size: u64,
     pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -926,6 +930,20 @@ fn valid_file_name(name: &str) -> bool {
         && !name.chars().any(|character| character.is_control())
 }
 
+/// Accepts canonical standard base64 (at most 32768 chars) decoding to JPEG.
+pub(crate) fn valid_file_ref_preview(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_FILE_PREVIEW_CHARS || !value.len().is_multiple_of(4) {
+        return false;
+    }
+    let Ok(decoded) = STANDARD.decode(value) else {
+        return false;
+    };
+    if decoded.is_empty() || STANDARD.encode(&decoded) != value {
+        return false;
+    }
+    decoded.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
 pub fn validate_file_ref(frame: &Value) -> Option<FileRef> {
     let record = frame.as_object()?;
     if record.get("type").and_then(Value::as_str) != Some("file_ref") {
@@ -956,12 +974,18 @@ pub fn validate_file_ref(frame: &Value) -> Option<FileRef> {
             return None;
         }
     }
+    let preview = record
+        .get("preview")
+        .and_then(Value::as_str)
+        .filter(|value| valid_file_ref_preview(value))
+        .map(str::to_owned);
     Some(FileRef {
         id: id.to_owned(),
         name: name.to_owned(),
         mime: mime.to_owned(),
         size,
         sha256: sha256.map(str::to_owned),
+        preview,
     })
 }
 
@@ -1467,6 +1491,63 @@ mod tests {
                 parse_server_frame(bad).expect("ignored offer"),
                 ServerFrame::Unknown
             );
+        }
+    }
+
+    #[test]
+    fn parses_file_offer_previews_and_ignores_invalid_ones() {
+        let digest = "ab".repeat(32);
+        let preview = "/9j/AA==";
+        let valid = serde_json::json!({
+            "type": "file_ref",
+            "id": "file-1",
+            "name": "photo.png",
+            "mime": "image/png",
+            "size": 11,
+            "sha256": digest,
+            "preview": preview,
+        });
+        match parse_server_frame(&valid.to_string()).expect("offer") {
+            ServerFrame::FileRef(offer) => {
+                assert_eq!(offer.preview.as_deref(), Some(preview));
+                assert_eq!(offer.sha256.as_deref(), Some(digest.as_str()));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let mut max_raw = vec![0u8; 24576];
+        max_raw[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        let max_preview = STANDARD.encode(&max_raw);
+        assert_eq!(max_preview.len(), MAX_FILE_PREVIEW_CHARS);
+        let mut max_offer = valid.clone();
+        max_offer["preview"] = serde_json::json!(max_preview);
+        match parse_server_frame(&max_offer.to_string()).expect("offer") {
+            ServerFrame::FileRef(offer) => assert_eq!(offer.preview, Some(max_preview)),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let mut oversized_raw = vec![0u8; 24577];
+        oversized_raw[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        let oversized = STANDARD.encode(&oversized_raw);
+        assert!(oversized.len() > MAX_FILE_PREVIEW_CHARS);
+        let non_jpeg = STANDARD.encode(b"plain text");
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!("not base64!"),
+            serde_json::json!(42),
+            serde_json::json!(non_jpeg),
+            serde_json::json!(oversized),
+        ] {
+            let mut offer = valid.clone();
+            offer["preview"] = bad;
+            match parse_server_frame(&offer.to_string()).expect("offer") {
+                ServerFrame::FileRef(parsed) => {
+                    assert_eq!(parsed.preview, None);
+                    assert_eq!(parsed.id, "file-1");
+                    assert_eq!(parsed.sha256.as_deref(), Some(digest.as_str()));
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
         }
     }
 
