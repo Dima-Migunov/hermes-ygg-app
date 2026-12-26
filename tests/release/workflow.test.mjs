@@ -18,12 +18,17 @@ describe('CI workflows', () => {
     expect(verify).toContain('scripts/toolchain.mjs node')
   })
 
-  it('release runs only for v* tags and checks the tag first', () => {
+  it('release runs on main and v* tags, skips existing releases, and checks tags', () => {
     const release = read('.github/workflows/release.yml')
+    expect(release).toContain('branches: [main]')
     expect(release).toContain('tags:')
     expect(release).toContain('v*')
     expect(release).toContain('tag')
     expect(release).toContain('package.json')
+    expect(release).toContain('gh release view "$tag"')
+    expect(release).toContain('refs/tags/$tag')
+    expect(release).toContain('should_release=false')
+    expect(release).toContain('--target "$GITHUB_SHA"')
     expect(release).toContain('android:')
     expect(release).toContain('ANDROID_KEYSTORE_BASE64')
     expect(release).toContain('Require the Android signing material')

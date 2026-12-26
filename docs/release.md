@@ -37,10 +37,12 @@ npx tauri signer generate -w ~/.tauri/hermes-ygg-updater.key
 The manifest endpoint is
 `https://github.com/Dima-Migunov/hermes-ygg-app/releases/latest/download/latest.json`.
 
-## Tag-driven release
+## Automatic and tag-triggered releases
 
-`release.yml` runs only for `v*` tags. A `check` job fails before packaging when
-the tag does not equal `v` plus the `package.json` version. The workflow then:
+`release.yml` runs on pushes to `main` and for `v*` tags. The `check` job
+computes the tag `v` plus the `package.json` version. On a `main` push it skips
+the release when that tag or GitHub Release already exists; on a `v*` tag push
+it fails before packaging when the tag does not match. The workflow then:
 
 1. runs `verify.yml`;
 2. builds Windows x64 NSIS, macOS arm64 DMG, and Linux x64/arm64 AppImage and

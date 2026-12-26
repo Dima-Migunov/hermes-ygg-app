@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
 
@@ -11,14 +12,40 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      should_release: ${{ steps.version.outputs.should_release }}
     steps:
       - uses: actions/checkout@v7
-      - name: Require the tag to match package.json before packaging
+      - name: Validate the tag or skip an existing release
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          node -e "const p=require('./package.json'); if ('v'+p.version !== process.env.GITHUB_REF_NAME) { console.error('tag '+process.env.GITHUB_REF_NAME+' does not match package.json '+p.version); process.exit(1) }"
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$GITHUB_REF_NAME" != "$tag" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match package.json $tag"
+              exit 1
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Release or tag $tag already exists; skipping"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
 
   verify:
     needs: check
+    if: needs.check.outputs.should_release == 'true'
     uses: ./.github/workflows/verify.yml
 
   build:
@@ -207,13 +234,21 @@ jobs:
           merge-multiple: true
       - name: Assemble and verify the release
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.check.outputs.version }}"
           node scripts/collect-release-assets.mjs --input artifacts --output release --version "$VERSION"
           node scripts/verify-release-assets.mjs --directory release --version "$VERSION"
       - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release/* \
-            --title "Hermes Ygg App $GITHUB_REF_NAME" \
-            --generate-notes
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            gh release create "$TAG" release/* \
+              --title "Hermes Ygg App $TAG" \
+              --generate-notes
+          else
+            gh release create "$TAG" release/* \
+              --title "Hermes Ygg App $TAG" \
+              --generate-notes \
+              --target "$GITHUB_SHA"
+          fi

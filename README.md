@@ -266,9 +266,12 @@ npm run tauri:sync
 npm run tauri:check
 ```
 
-Push a tag equal to `v<version>`; a mismatch fails before packaging. A release
-publishes the six desktop installers, `SHA256SUMS.txt`, the Yggdrasil license,
-and the sidecar source notice. See [docs/release.md](docs/release.md).
+Push the version bump to `main`; the release workflow publishes the matching
+`v<version>` release automatically unless that tag or release already exists.
+A `v<version>` tag can still be pushed explicitly; a mismatch fails before
+packaging. A release publishes the six desktop installers, `SHA256SUMS.txt`,
+the Yggdrasil license, and the sidecar source notice. See
+[docs/release.md](docs/release.md).
 
 ## Troubleshooting
 
