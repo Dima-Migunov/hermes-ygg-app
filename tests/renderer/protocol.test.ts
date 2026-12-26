@@ -1,8 +1,24 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import { type PromptEvent, type UiResponseFrame, type ServerFrame, type UiResponseType, type UiToolDisplay, type UiToolMetadata, type UiToolMode } from 'hermes-app-common'
-import { type ClientConfig, type Identity } from '@shared/protocol'
+import {
+  FILE_UPLOAD_CHUNK_BYTES,
+  MANAGED_FILE_LISTING_ENTRY_LIMIT,
+  MANAGED_FILE_MAX_BYTES,
+  MANAGED_FILE_PATH_MAX_BYTES,
+  MANAGED_FILES_FEATURE,
+  type ClientConfig,
+  type Identity,
+} from '@shared/protocol'
 
 describe('shared protocol types', () => {
+  it('mirrors the managed-files feature and bounds', () => {
+    expect(MANAGED_FILES_FEATURE).toBe('managed-files')
+    expect(MANAGED_FILE_PATH_MAX_BYTES).toBe(4096)
+    expect(MANAGED_FILE_MAX_BYTES).toBe(100 * 1024 * 1024)
+    expect(FILE_UPLOAD_CHUNK_BYTES).toBe(1024 * 1024)
+    expect(MANAGED_FILE_LISTING_ENTRY_LIMIT).toBe(1000)
+  })
+
   it('models the Yggdrasil identity and ticket-only configuration', () => {
     expectTypeOf<Identity>().toEqualTypeOf<{ address: string; publicKey: string }>()
     expectTypeOf<ClientConfig>().toEqualTypeOf<{ ticket: string | null }>()

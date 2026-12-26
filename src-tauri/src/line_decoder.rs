@@ -32,6 +32,10 @@ impl LineDecoder {
         std::mem::take(&mut self.pending)
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, AppError> {
         self.pending.extend_from_slice(chunk);
 

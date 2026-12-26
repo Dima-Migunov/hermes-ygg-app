@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::errors::{AppError, ALLOWLIST_HINT};
+use crate::errors::{AppError, ErrorCode, ALLOWLIST_HINT};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 65_536;
@@ -25,6 +26,7 @@ pub const UI_CONTROL_FEATURE: &str = "ui-control";
 pub const SESSION_DELETE_FEATURE: &str = "session-delete";
 pub const FILE_TRANSFER_FEATURE: &str = "file-transfer";
 pub const FILE_TRANSFER_BINARY_FEATURE: &str = "file-transfer-binary";
+pub const MANAGED_FILES_FEATURE: &str = "managed-files";
 
 pub const CLIENT_FEATURES: &[&str] = &[
     MODELS_FEATURE,
@@ -35,9 +37,10 @@ pub const CLIENT_FEATURES: &[&str] = &[
     SESSION_DELETE_FEATURE,
     FILE_TRANSFER_FEATURE,
     FILE_TRANSFER_BINARY_FEATURE,
+    MANAGED_FILES_FEATURE,
 ];
 
-pub const ERROR_VALUES: [&str; 16] = [
+pub const ERROR_VALUES: [&str; 26] = [
     "invalid_prompt",
     "protocol_unsupported",
     "prompt_too_large",
@@ -54,7 +57,25 @@ pub const ERROR_VALUES: [&str; 16] = [
     "attachment_rejected",
     "file_unavailable",
     "session_delete_unavailable",
+    "managed_files_unavailable",
+    "invalid_path",
+    "path_forbidden",
+    "not_found",
+    "not_a_file",
+    "not_a_directory",
+    "conflict",
+    "directory_not_empty",
+    "file_too_large",
+    "io_error",
 ];
+
+pub const MAX_MANAGED_FILE_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_FILES_FRAME_BYTES: usize = 256 * 1024;
+pub const MAX_FILES_LISTING_ENTRIES: usize = 1000;
+pub const FILES_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+pub const FILES_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_FILES_PATH_BYTES: usize = 4096;
+pub const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 
 pub const MAX_ATTACHMENTS: usize = 10;
 pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
@@ -98,6 +119,7 @@ pub struct Capabilities {
     pub session_delete: bool,
     pub file_transfer: bool,
     pub file_transfer_binary: bool,
+    pub managed_files: bool,
 }
 
 impl Capabilities {
@@ -112,6 +134,7 @@ impl Capabilities {
             session_delete: has(SESSION_DELETE_FEATURE),
             file_transfer: has(FILE_TRANSFER_FEATURE),
             file_transfer_binary: has(FILE_TRANSFER_BINARY_FEATURE),
+            managed_files: has(MANAGED_FILES_FEATURE),
         }
     }
 
@@ -1289,9 +1312,469 @@ pub fn map_server_error(value: &str) -> String {
         "session_delete_unavailable" => {
             "The server does not support deleting the agent session; it was deleted locally only."
         }
+        "managed_files_unavailable" => "File management is not supported by this server.",
+        "invalid_path" => "The file path is invalid.",
+        "path_forbidden" => "That location is not available.",
+        "not_found" => "The file or folder was not found.",
+        "not_a_file" => "That item is not a file.",
+        "not_a_directory" => "That item is not a folder.",
+        "conflict" => "An item with that name already exists.",
+        "directory_not_empty" => "The folder is not empty.",
+        "file_too_large" => "The file exceeds the 100 MiB limit.",
+        "io_error" => "The server could not complete the file operation.",
         _ => "The server returned an unknown error.",
     };
     message.to_owned()
+}
+
+// --- Managed files ---------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_directory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_link: Option<bool>,
+    pub size: Option<u64>,
+    pub mtime: Option<f64>,
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedFileRoot {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedFileListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub can_change_path: bool,
+    pub roots: Vec<ManagedFileRoot>,
+    pub entries: Vec<ManagedFileEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedFileReadStart {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManagedFileEntryResult {
+    pub path: String,
+    pub entry: ManagedFileEntry,
+}
+
+pub fn managed_files_unsupported_error() -> AppError {
+    AppError::new(
+        ErrorCode::Server,
+        "File management is not supported by this server.",
+    )
+}
+
+/// Maps the channel's stable managed-files error values to concise, path-free
+/// application errors. Unknown values never echo server text.
+pub fn managed_files_error(code: &str) -> AppError {
+    match code {
+        "managed_files_unavailable" => managed_files_unsupported_error(),
+        "invalid_path" => AppError::configuration("The file path is invalid."),
+        "path_forbidden" => AppError::new(ErrorCode::Server, "That location is not available."),
+        "not_found" => AppError::not_found("The file or folder was not found."),
+        "not_a_file" => AppError::new(ErrorCode::Server, "That item is not a file."),
+        "not_a_directory" => AppError::new(ErrorCode::Server, "That item is not a folder."),
+        "conflict" => AppError::new(ErrorCode::Server, "An item with that name already exists."),
+        "directory_not_empty" => AppError::new(ErrorCode::Server, "The folder is not empty."),
+        "file_too_large" => AppError::configuration("The file exceeds the 100 MiB limit."),
+        "io_error" | "internal_error" => AppError::new(
+            ErrorCode::Server,
+            "The server could not complete the file operation.",
+        ),
+        "timeout" => AppError::new(ErrorCode::Timeout, "The file operation timed out."),
+        "unauthorized" => AppError::new(
+            ErrorCode::Server,
+            "The server rejected this client. Verify that it is allowed on the server.",
+        ),
+        "rate_limited" => AppError::new(ErrorCode::Busy, "The server is busy. Try again shortly."),
+        "invalid_prompt" | "prompt_too_large" => {
+            AppError::protocol("The server rejected the file request.")
+        }
+        _ => AppError::new(ErrorCode::Server, "The server rejected the file operation."),
+    }
+}
+
+pub fn validate_managed_path(path: &str) -> Result<(), AppError> {
+    if path.is_empty() || path.len() > MAX_FILES_PATH_BYTES || path.contains('\0') {
+        return Err(AppError::configuration(
+            "Invalid request: the file path is invalid.",
+        ));
+    }
+    Ok(())
+}
+
+fn managed_path_text(value: &Value) -> Option<String> {
+    let path = value.as_str()?;
+    if path.is_empty() || path.len() > MAX_FILES_PATH_BYTES || path.contains('\0') {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+fn encode_managed_request<T: Serialize>(frame: &T) -> Result<String, AppError> {
+    let mut line = serde_json::to_string(frame)
+        .map_err(|_| AppError::configuration("The file request could not be encoded."))?;
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(AppError::configuration(
+            "The file request exceeds the 64 KiB line limit.",
+        ));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+#[derive(Serialize)]
+struct FilesListRequest<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct FilesPathRequest<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    path: &'a str,
+}
+
+#[derive(Serialize)]
+struct FilesUploadRequest<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    path: &'a str,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct FilesDeleteRequest<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    path: &'a str,
+    recursive: bool,
+}
+
+pub fn serialize_files_list_request(path: Option<&str>) -> Result<String, AppError> {
+    if let Some(path) = path {
+        validate_managed_path(path)?;
+    }
+    encode_managed_request(&FilesListRequest {
+        kind: "files_list",
+        path,
+    })
+}
+
+pub fn serialize_files_read_request(path: &str) -> Result<String, AppError> {
+    validate_managed_path(path)?;
+    encode_managed_request(&FilesPathRequest {
+        kind: "files_read",
+        path,
+    })
+}
+
+pub fn serialize_files_upload_request(path: &str, size: u64) -> Result<String, AppError> {
+    validate_managed_path(path)?;
+    if size == 0 {
+        return Err(AppError::configuration(
+            "Invalid request: the upload size is invalid.",
+        ));
+    }
+    if size > MAX_MANAGED_FILE_BYTES {
+        return Err(managed_files_error("file_too_large"));
+    }
+    encode_managed_request(&FilesUploadRequest {
+        kind: "files_upload",
+        path,
+        size,
+    })
+}
+
+pub fn serialize_files_mkdir_request(path: &str) -> Result<String, AppError> {
+    validate_managed_path(path)?;
+    encode_managed_request(&FilesPathRequest {
+        kind: "files_mkdir",
+        path,
+    })
+}
+
+pub fn serialize_files_delete_request(path: &str, recursive: bool) -> Result<String, AppError> {
+    validate_managed_path(path)?;
+    encode_managed_request(&FilesDeleteRequest {
+        kind: "files_delete",
+        path,
+        recursive,
+    })
+}
+
+fn parse_managed_response(
+    line: &str,
+    limit: usize,
+    invalid: &'static str,
+) -> Result<Value, AppError> {
+    if line.len() > limit {
+        return Err(AppError::protocol(format!(
+            "A file response line exceeded the {limit}-byte limit."
+        )));
+    }
+    let response: Value = serde_json::from_str(line).map_err(|_| AppError::protocol(invalid))?;
+    if !response.is_object() {
+        return Err(AppError::protocol(invalid));
+    }
+    if response.get("type").and_then(Value::as_str) == Some("error") {
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(AppError::protocol(
+                "The server sent an oversized file error frame.",
+            ));
+        }
+        let code = response
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Err(managed_files_error(code));
+    }
+    Ok(response)
+}
+
+fn field<'a>(
+    record: &'a serde_json::Map<String, Value>,
+    snake: &str,
+    camel: &str,
+) -> Option<&'a Value> {
+    record.get(snake).or_else(|| record.get(camel))
+}
+
+fn parse_managed_root(value: &Value) -> Option<ManagedFileRoot> {
+    let record = value.as_object()?;
+    let label = record.get("label")?.as_str()?;
+    let path = managed_path_text(record.get("path")?)?;
+    if label.is_empty() || label.contains('\0') {
+        return None;
+    }
+    Some(ManagedFileRoot {
+        label: label.to_owned(),
+        path,
+    })
+}
+
+fn valid_managed_mime(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|character| character.is_control())
+}
+
+fn parse_managed_entry(value: &Value) -> Option<ManagedFileEntry> {
+    let record = value.as_object()?;
+    let name = record.get("name")?.as_str()?;
+    let path = managed_path_text(record.get("path")?)?;
+    if name.is_empty() || name.contains('\0') {
+        return None;
+    }
+    let is_directory = field(record, "is_directory", "isDirectory")?.as_bool()?;
+    let size = match record.get("size")? {
+        Value::Null => None,
+        value => Some(value.as_u64()?),
+    };
+    let mtime = match record.get("mtime")? {
+        Value::Null => None,
+        value => {
+            let number = value.as_f64()?;
+            if !number.is_finite() {
+                return None;
+            }
+            Some(number)
+        }
+    };
+    let mime_type = match field(record, "mime_type", "mimeType")? {
+        Value::Null => None,
+        Value::String(text) if valid_managed_mime(text) => Some(text.to_owned()),
+        _ => return None,
+    };
+    let broken_link = match field(record, "broken_link", "brokenLink") {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(true),
+        Some(_) => return None,
+    };
+    Some(ManagedFileEntry {
+        name: name.to_owned(),
+        path,
+        is_directory,
+        broken_link,
+        size,
+        mtime,
+        mime_type,
+    })
+}
+
+pub fn parse_files_list_response(line: &str) -> Result<ManagedFileListing, AppError> {
+    let invalid = "The server returned an invalid file listing.";
+    let response = parse_managed_response(line, MAX_FILES_FRAME_BYTES, invalid)?;
+    if response.get("type").and_then(Value::as_str) != Some("files_list") {
+        return Err(AppError::protocol(invalid));
+    }
+    let record = response
+        .as_object()
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    let path = record
+        .get("path")
+        .and_then(managed_path_text)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    let parent = match record
+        .get("parent")
+        .ok_or_else(|| AppError::protocol(invalid))?
+    {
+        Value::Null => None,
+        value => Some(managed_path_text(value).ok_or_else(|| AppError::protocol(invalid))?),
+    };
+    let can_change_path = field(record, "can_change_path", "canChangePath")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    let raw_roots = record
+        .get("roots")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    let roots = raw_roots.iter().filter_map(parse_managed_root).collect();
+    let raw_entries = record
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    if raw_entries.len() > MAX_FILES_LISTING_ENTRIES {
+        return Err(AppError::protocol(
+            "The file listing exceeds the 1000-entry limit.",
+        ));
+    }
+    let truncated = match response.get("truncated") {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err(AppError::protocol(invalid)),
+    };
+    let entries = raw_entries.iter().filter_map(parse_managed_entry).collect();
+    Ok(ManagedFileListing {
+        path,
+        parent,
+        can_change_path,
+        roots,
+        entries,
+        truncated,
+    })
+}
+
+pub fn parse_files_read_start_response(line: &str) -> Result<ManagedFileReadStart, AppError> {
+    let invalid = "The server returned an invalid file header.";
+    let response = parse_managed_response(line, MAX_FRAME_BYTES, invalid)?;
+    if response.get("type").and_then(Value::as_str) != Some("files_read_start") {
+        return Err(AppError::protocol(invalid));
+    }
+    let path = response
+        .get("path")
+        .and_then(managed_path_text)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    let name = response
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && !value.contains('\0'))
+        .map(str::to_owned)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    let mime_type = response
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .filter(|value| valid_managed_mime(value))
+        .map(str::to_owned)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    let size = response
+        .get("size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    if size > MAX_MANAGED_FILE_BYTES {
+        return Err(managed_files_error("file_too_large"));
+    }
+    Ok(ManagedFileReadStart {
+        path,
+        name,
+        size,
+        mime_type,
+    })
+}
+
+pub fn parse_files_upload_ready_response(line: &str) -> Result<String, AppError> {
+    let invalid = "The server returned an invalid upload response.";
+    let response = parse_managed_response(line, MAX_FRAME_BYTES, invalid)?;
+    if response.get("type").and_then(Value::as_str) != Some("files_upload_ready") {
+        return Err(AppError::protocol(invalid));
+    }
+    response
+        .get("path")
+        .and_then(managed_path_text)
+        .ok_or_else(|| AppError::protocol(invalid))
+}
+
+fn parse_files_entry_result(
+    line: &str,
+    expected_type: &str,
+    invalid: &'static str,
+) -> Result<ManagedFileEntryResult, AppError> {
+    let response = parse_managed_response(line, MAX_FRAME_BYTES, invalid)?;
+    if response.get("type").and_then(Value::as_str) != Some(expected_type) {
+        return Err(AppError::protocol(invalid));
+    }
+    let path = response
+        .get("path")
+        .and_then(managed_path_text)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    let entry = response
+        .get("entry")
+        .and_then(parse_managed_entry)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    Ok(ManagedFileEntryResult { path, entry })
+}
+
+pub fn parse_files_upload_response(line: &str) -> Result<ManagedFileEntryResult, AppError> {
+    parse_files_entry_result(
+        line,
+        "files_upload",
+        "The server returned an invalid upload response.",
+    )
+}
+
+pub fn parse_files_mkdir_response(line: &str) -> Result<ManagedFileEntryResult, AppError> {
+    parse_files_entry_result(
+        line,
+        "files_mkdir",
+        "The server returned an invalid folder response.",
+    )
+}
+
+pub fn parse_files_delete_response(line: &str) -> Result<String, AppError> {
+    let invalid = "The server returned an invalid deletion response.";
+    let response = parse_managed_response(line, MAX_FRAME_BYTES, invalid)?;
+    if response.get("type").and_then(Value::as_str) != Some("files_delete") {
+        return Err(AppError::protocol(invalid));
+    }
+    let path = response
+        .get("path")
+        .and_then(managed_path_text)
+        .ok_or_else(|| AppError::protocol(invalid))?;
+    match response.get("deleted").and_then(Value::as_bool) {
+        Some(true) => Ok(path),
+        Some(false) => Err(AppError::protocol(
+            "The server did not confirm the deletion.",
+        )),
+        None => Err(AppError::protocol(invalid)),
+    }
 }
 
 #[cfg(test)]
@@ -1590,6 +2073,7 @@ mod tests {
                 "ui-control".to_owned(),
                 "file-transfer".to_owned(),
                 "file-transfer-binary".to_owned(),
+                "managed-files".to_owned(),
                 "future".to_owned(),
             ],
         };
@@ -1598,8 +2082,10 @@ mod tests {
         assert!(caps.ui_control);
         assert!(caps.file_transfer);
         assert!(caps.file_transfer_binary);
+        assert!(caps.managed_files);
         assert_eq!(caps.line_cap(), MAX_UI_FRAME_BYTES);
         assert_eq!(Capabilities::from_features(&[]).line_cap(), MAX_FRAME_BYTES);
+        assert!(!Capabilities::from_features(&[]).managed_files);
     }
 
     #[test]
@@ -1762,5 +2248,358 @@ mod tests {
         for invalid in ["", "..", "a..b", "a/b", "a b", "a\0b", &"a".repeat(129)] {
             assert!(!is_valid_session_id(invalid), "{invalid:?} must be invalid");
         }
+    }
+
+    #[test]
+    fn advertises_and_parses_the_managed_files_feature() {
+        assert!(CLIENT_FEATURES.contains(&MANAGED_FILES_FEATURE));
+        let hello = serialize_hello("ab", NONCE, "cd");
+        let value: Value = serde_json::from_str(hello.trim()).expect("json");
+        assert!(value["features"]
+            .as_array()
+            .expect("features")
+            .iter()
+            .any(|feature| feature == "managed-files"));
+        let hello = ServerHello {
+            protocol: 1,
+            features: vec!["managed-files".to_owned()],
+        };
+        assert!(hello.capabilities().managed_files);
+        assert!(!Capabilities::from_features(&["models".to_owned()]).managed_files);
+        assert_eq!(MANAGED_FILES_FEATURE, "managed-files");
+        assert_eq!(MAX_MANAGED_FILE_BYTES, 100 * 1024 * 1024);
+        assert_eq!(MAX_FILES_FRAME_BYTES, 256 * 1024);
+        assert_eq!(MAX_FILES_LISTING_ENTRIES, 1000);
+        assert_eq!(FILES_TRANSFER_IDLE_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(MAX_FILES_PATH_BYTES, 4096);
+    }
+
+    #[test]
+    fn serializes_bounded_managed_file_request_lines() {
+        assert_eq!(
+            serialize_files_list_request(None).expect("list"),
+            "{\"type\":\"files_list\"}\n"
+        );
+        assert_eq!(
+            serialize_files_list_request(Some("/home/user")).expect("list path"),
+            "{\"type\":\"files_list\",\"path\":\"/home/user\"}\n"
+        );
+        assert_eq!(
+            serialize_files_read_request("/a/b").expect("read"),
+            "{\"type\":\"files_read\",\"path\":\"/a/b\"}\n"
+        );
+        assert_eq!(
+            serialize_files_upload_request("/a/b", 5).expect("upload"),
+            "{\"type\":\"files_upload\",\"path\":\"/a/b\",\"size\":5}\n"
+        );
+        assert_eq!(
+            serialize_files_mkdir_request("/a/b").expect("mkdir"),
+            "{\"type\":\"files_mkdir\",\"path\":\"/a/b\"}\n"
+        );
+        assert_eq!(
+            serialize_files_delete_request("/a/b", true).expect("delete"),
+            "{\"type\":\"files_delete\",\"path\":\"/a/b\",\"recursive\":true}\n"
+        );
+        assert!(serialize_files_list_request(Some(&"x".repeat(MAX_FILES_PATH_BYTES + 1))).is_err());
+        assert!(serialize_files_list_request(Some("")).is_err());
+        assert!(serialize_files_read_request("bad\0path").is_err());
+        assert!(serialize_files_upload_request("/a", 0).is_err());
+        assert_eq!(
+            serialize_files_upload_request("/a", MAX_MANAGED_FILE_BYTES + 1)
+                .expect_err("too large")
+                .message,
+            "The file exceeds the 100 MiB limit."
+        );
+        let path = "/".to_owned() + &"a".repeat(MAX_FILES_PATH_BYTES - 1);
+        let line = serialize_files_mkdir_request(&path).expect("max path");
+        assert!(line.len() - 1 <= MAX_FRAME_BYTES);
+        assert_eq!(path.len(), MAX_FILES_PATH_BYTES);
+    }
+
+    #[test]
+    fn parses_listings_with_ordered_roots_and_drops_malformed_items() {
+        let line = r#"{
+            "type":"files_list",
+            "path":"/home/user",
+            "parent":null,
+            "can_change_path":true,
+            "roots":[
+                {"label":"Home","path":"/home/user"},
+                {"label":"","path":"/bad"},
+                {"label":"Served files","path":"/srv/files","extra":true},
+                "nope"
+            ],
+            "entries":[
+                {"name":"docs","path":"/home/user/docs","is_directory":true,"size":null,"mtime":1700000000.0,"mime_type":null},
+                {"name":"bad","path":"/home/user/bad","is_directory":"yes","size":1,"mtime":null,"mime_type":null},
+                {"name":"report.txt","path":"/home/user/report.txt","is_directory":false,"broken_link":true,"size":5,"mtime":1700000000,"mime_type":"text/plain","ignored":1},
+                {"name":"missing","path":"/home/user/missing","is_directory":false},
+                {"name":"neg","path":"/home/user/neg","is_directory":false,"size":-1,"mtime":null,"mime_type":null}
+            ],
+            "truncated":false,
+            "future":true
+        }"#;
+        let listing = parse_files_list_response(line).expect("listing");
+        assert_eq!(listing.path, "/home/user");
+        assert_eq!(listing.parent, None);
+        assert!(listing.can_change_path);
+        assert_eq!(
+            listing.roots,
+            vec![
+                ManagedFileRoot {
+                    label: "Home".to_owned(),
+                    path: "/home/user".to_owned()
+                },
+                ManagedFileRoot {
+                    label: "Served files".to_owned(),
+                    path: "/srv/files".to_owned()
+                }
+            ]
+        );
+        assert_eq!(listing.entries.len(), 2);
+        assert_eq!(listing.entries[0].name, "docs");
+        assert_eq!(listing.entries[0].size, None);
+        assert_eq!(listing.entries[0].mime_type, None);
+        assert_eq!(listing.entries[1].broken_link, Some(true));
+        assert_eq!(listing.entries[1].size, Some(5));
+        assert_eq!(listing.entries[1].mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(listing.truncated, Some(false));
+
+        let serialized = serde_json::to_value(&listing).expect("serialize");
+        assert!(serialized.get("canChangePath").is_some());
+        assert!(serialized.get("can_change_path").is_none());
+        assert_eq!(serialized["entries"][1]["isDirectory"], false);
+        assert_eq!(serialized["entries"][1]["brokenLink"], true);
+        assert_eq!(serialized["entries"][1]["mimeType"], "text/plain");
+        assert_eq!(serialized["entries"][0]["size"], Value::Null);
+    }
+
+    #[test]
+    fn bounds_and_rejects_malformed_listings() {
+        let entries: Vec<Value> = (0..MAX_FILES_LISTING_ENTRIES + 2)
+            .map(|index| {
+                serde_json::json!({
+                    "name": format!("f{index}"),
+                    "path": format!("/home/f{index}"),
+                    "is_directory": false,
+                    "size": 0,
+                    "mtime": null,
+                    "mime_type": null
+                })
+            })
+            .collect();
+        let listing = serde_json::json!({
+            "type": "files_list",
+            "path": "/home",
+            "parent": "/",
+            "can_change_path": false,
+            "roots": [{"label": "Files", "path": "/home"}],
+            "entries": entries
+        });
+        assert_eq!(
+            parse_files_list_response(&listing.to_string())
+                .expect_err("over entry bound")
+                .code,
+            ErrorCode::Protocol
+        );
+
+        for invalid in [
+            "not json",
+            "[]",
+            r#"{"type":"delta","content":"x"}"#,
+            r#"{"type":"files_list","path":"","parent":null,"can_change_path":true,"roots":[],"entries":[]}"#,
+            r#"{"type":"files_list","path":"/a","parent":null,"can_change_path":true,"roots":{},"entries":[]}"#,
+            r#"{"type":"files_list","path":"/a","parent":null,"can_change_path":true,"roots":[],"entries":{}}"#,
+            r#"{"type":"files_list","path":"/a","can_change_path":true,"roots":[],"entries":[]}"#,
+            r#"{"type":"files_list","path":"/a","parent":null,"can_change_path":"yes","roots":[],"entries":[]}"#,
+            r#"{"type":"files_list","path":"/a","parent":null,"can_change_path":true,"roots":[],"entries":[],"truncated":"yes"}"#,
+        ] {
+            assert_eq!(
+                parse_files_list_response(invalid).expect_err(invalid).code,
+                ErrorCode::Protocol,
+                "{invalid}"
+            );
+        }
+        let oversized = format!(
+            r#"{{"type":"files_list","path":"/a","parent":null,"can_change_path":true,"roots":[],"entries":[],"x":"{}"}}"#,
+            "x".repeat(MAX_FILES_FRAME_BYTES)
+        );
+        assert_eq!(
+            parse_files_list_response(&oversized)
+                .expect_err("oversize")
+                .code,
+            ErrorCode::Protocol
+        );
+    }
+
+    #[test]
+    fn maps_every_stable_managed_files_error_code() {
+        let cases = [
+            (
+                "managed_files_unavailable",
+                ErrorCode::Server,
+                "File management is not supported by this server.",
+            ),
+            (
+                "invalid_path",
+                ErrorCode::Configuration,
+                "The file path is invalid.",
+            ),
+            (
+                "path_forbidden",
+                ErrorCode::Server,
+                "That location is not available.",
+            ),
+            (
+                "not_found",
+                ErrorCode::NotFound,
+                "The file or folder was not found.",
+            ),
+            ("not_a_file", ErrorCode::Server, "That item is not a file."),
+            (
+                "not_a_directory",
+                ErrorCode::Server,
+                "That item is not a folder.",
+            ),
+            (
+                "conflict",
+                ErrorCode::Server,
+                "An item with that name already exists.",
+            ),
+            (
+                "directory_not_empty",
+                ErrorCode::Server,
+                "The folder is not empty.",
+            ),
+            (
+                "file_too_large",
+                ErrorCode::Configuration,
+                "The file exceeds the 100 MiB limit.",
+            ),
+            (
+                "io_error",
+                ErrorCode::Server,
+                "The server could not complete the file operation.",
+            ),
+            (
+                "internal_error",
+                ErrorCode::Server,
+                "The server could not complete the file operation.",
+            ),
+            (
+                "timeout",
+                ErrorCode::Timeout,
+                "The file operation timed out.",
+            ),
+            (
+                "rate_limited",
+                ErrorCode::Busy,
+                "The server is busy. Try again shortly.",
+            ),
+            (
+                "invalid_prompt",
+                ErrorCode::Protocol,
+                "The server rejected the file request.",
+            ),
+            (
+                "prompt_too_large",
+                ErrorCode::Protocol,
+                "The server rejected the file request.",
+            ),
+        ];
+        for (code, expected_code, expected_message) in cases {
+            let error = managed_files_error(code);
+            assert_eq!(error.code, expected_code, "{code}");
+            assert_eq!(error.message, expected_message, "{code}");
+            let frame = serde_json::json!({"type": "error", "message": code});
+            let parsed = parse_files_mkdir_response(&frame.to_string()).expect_err(code);
+            assert_eq!(parsed.code, expected_code);
+            assert_eq!(parsed.message, expected_message);
+            assert!(!parsed.message.contains('/'), "no path leaks for {code}");
+        }
+        let unknown = parse_files_list_response(
+            &serde_json::json!({"type":"error","message":"/secret/host/path exploded"}).to_string(),
+        )
+        .expect_err("unknown");
+        assert_eq!(unknown.code, ErrorCode::Server);
+        assert_eq!(unknown.message, "The server rejected the file operation.");
+    }
+
+    #[test]
+    fn parses_read_upload_mkdir_and_delete_responses() {
+        let header = parse_files_read_start_response(
+            r#"{"type":"files_read_start","path":"/a/b.txt","name":"b.txt","size":5,"mime_type":"text/plain"}"#,
+        )
+        .expect("header");
+        assert_eq!(header.path, "/a/b.txt");
+        assert_eq!(header.name, "b.txt");
+        assert_eq!(header.size, 5);
+        assert_eq!(header.mime_type, "text/plain");
+        assert_eq!(
+            parse_files_read_start_response(&format!(
+                r#"{{"type":"files_read_start","path":"/a","name":"a","size":{},"mime_type":"text/plain"}}"#,
+                MAX_MANAGED_FILE_BYTES + 1
+            ))
+            .expect_err("too large")
+            .message,
+            "The file exceeds the 100 MiB limit."
+        );
+        for invalid in [
+            r#"{"type":"files_read_start","path":"/a","name":"a","size":-1,"mime_type":"text/plain"}"#,
+            r#"{"type":"files_read_start","path":"/a","name":"","size":0,"mime_type":"text/plain"}"#,
+            r#"{"type":"files_read_start","path":"/a","name":"a","size":1,"mime_type":""}"#,
+            r#"{"type":"files_read_start","path":"/a","name":"a","size":1.5,"mime_type":"text/plain"}"#,
+        ] {
+            assert_eq!(
+                parse_files_read_start_response(invalid)
+                    .expect_err(invalid)
+                    .code,
+                ErrorCode::Protocol
+            );
+        }
+        let huge_header = format!(
+            r#"{{"type":"files_read_start","path":"/a","name":"a","size":1,"mime_type":"text/plain","x":"{}"}}"#,
+            "x".repeat(MAX_FRAME_BYTES)
+        );
+        assert_eq!(
+            parse_files_read_start_response(&huge_header)
+                .expect_err("header over 64 KiB")
+                .code,
+            ErrorCode::Protocol
+        );
+        assert_eq!(
+            parse_files_upload_ready_response(r#"{"type":"files_upload_ready","path":"/a"}"#)
+                .expect("ready"),
+            "/a"
+        );
+        assert!(parse_files_upload_ready_response(r#"{"type":"files_upload_ready"}"#).is_err());
+
+        let entry = r#"{"name":"new.txt","path":"/a/new.txt","is_directory":false,"size":5,"mtime":1,"mime_type":"text/plain"}"#;
+        let upload = parse_files_upload_response(&format!(
+            r#"{{"type":"files_upload","path":"/a/new.txt","entry":{entry}}}"#
+        ))
+        .expect("upload");
+        assert_eq!(upload.path, "/a/new.txt");
+        assert_eq!(upload.entry.size, Some(5));
+        let mkdir = parse_files_mkdir_response(&format!(
+            r#"{{"type":"files_mkdir","path":"/a/dir","entry":{}}}"#,
+            r#"{"name":"dir","path":"/a/dir","is_directory":true,"size":null,"mtime":null,"mime_type":null}"#
+        ))
+        .expect("mkdir");
+        assert_eq!(mkdir.entry.name, "dir");
+        assert!(parse_files_upload_response(
+            r#"{"type":"files_upload","path":"/a/new.txt","entry":{"name":"x"}}"#
+        )
+        .is_err());
+
+        assert_eq!(
+            parse_files_delete_response(r#"{"type":"files_delete","path":"/a","deleted":true}"#)
+                .expect("delete"),
+            "/a"
+        );
+        assert!(parse_files_delete_response(
+            r#"{"type":"files_delete","path":"/a","deleted":false}"#
+        )
+        .is_err());
     }
 }

@@ -7,6 +7,7 @@ import type {
   StoredMessage,
 } from 'hermes-app-common'
 import { CommandPalette } from 'hermes-app-common'
+import { FilesPage } from 'hermes-app-common'
 import { ModelPicker } from 'hermes-app-common'
 import { SessionWorkspace } from 'hermes-app-common'
 import { Sidebar } from 'hermes-app-common'
@@ -20,12 +21,12 @@ import { bridge } from './bridge'
 import { isMobileRuntime } from './runtime'
 import { useMediaQuery } from 'hermes-app-common'
 import { useSidebarState } from 'hermes-app-common'
-import { updaterPort, workspacePort } from './ports'
+import { filesPort, updaterPort, workspacePort } from './ports'
 
 const APP_NAME = 'Hermes Agent Ygg'
 
-type ActiveView = 'chat' | 'settings'
-type FocusTarget = 'toggle' | 'composer' | 'settings'
+type ActiveView = 'chat' | 'files' | 'settings'
+type FocusTarget = 'toggle' | 'composer' | 'settings' | 'files'
 
 const COMPACT_BREAKPOINT = '(max-width: 720px)'
 const NO_MESSAGES: StoredMessage[] = []
@@ -108,6 +109,7 @@ export default function App() {
   const sidebar = useSidebarState(compact)
   const settingsButtonRef = useRef<HTMLButtonElement>(null)
   const settingsHeadingRef = useRef<HTMLHeadingElement>(null)
+  const filesHeadingRef = useRef<HTMLHeadingElement>(null)
   const sidebarToggleRef = useRef<HTMLButtonElement>(null)
   const composerInputRef = useRef<HTMLTextAreaElement>(null)
   const returnFocusToSettingsRef = useRef(false)
@@ -192,7 +194,9 @@ export default function App() {
         ? sidebarToggleRef.current
         : target === 'composer'
           ? composerInputRef.current
-          : settingsHeadingRef.current
+          : target === 'files'
+            ? filesHeadingRef.current
+            : settingsHeadingRef.current
     if (!element) return
     element.focus()
     focusIntentRef.current = null
@@ -207,6 +211,12 @@ export default function App() {
     requestFocus('settings')
     sidebar.close()
     setActiveView('settings')
+  }, [requestFocus, sidebar])
+
+  const openFiles = useCallback((): void => {
+    requestFocus('files')
+    sidebar.close()
+    setActiveView('files')
   }, [requestFocus, sidebar])
 
   const handleToggle = useCallback((): void => {
@@ -277,7 +287,7 @@ export default function App() {
         expanded={sidebar.expanded}
         compact={compact}
         sessions={state.sessions}
-        activeSessionId={state.activeSessionId}
+        activeSessionId={activeView === 'chat' ? state.activeSessionId : null}
         workingSessionIds={workingSessionIds}
         version={version}
         status={state.connection}
@@ -289,6 +299,8 @@ export default function App() {
         onRename={handleSessionRename}
         onDelete={handleSessionDelete}
         onSettings={openSettings}
+        onFiles={openFiles}
+        filesActive={activeView === 'files'}
         onBackdrop={handleSessionBackdrop}
       />
 
@@ -335,6 +347,10 @@ export default function App() {
             onPreserve={handlePreserve}
           />
         ))}
+
+        {activeView === 'files' ? (
+          <FilesPage port={filesPort} headingRef={filesHeadingRef} />
+        ) : null}
 
         {activeView === 'settings' ? (
           <SettingsScreen

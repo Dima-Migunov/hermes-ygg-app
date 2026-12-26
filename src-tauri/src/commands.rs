@@ -2,7 +2,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{State, WebviewWindow};
+use std::path::PathBuf;
+use tauri::{Manager, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use tauri_plugin_opener::OpenerExt;
@@ -10,8 +11,11 @@ use tauri_plugin_opener::OpenerExt;
 use crate::attachments::{self, AttachmentPayload};
 use crate::downloads::DownloadState;
 use crate::errors::AppError;
+use crate::files;
 use crate::protocol::{
-    is_valid_id, is_valid_session_id, AppNotice, ConnectionStatus, ModelCatalog, PROMPT_TEXT_LIMIT,
+    is_valid_id, is_valid_session_id, AppNotice, ConnectionStatus, ManagedFileEntry,
+    ManagedFileListing, ModelCatalog, MAX_MANAGED_FILE_BYTES, MAX_UPLOAD_CHUNK_BYTES,
+    PROMPT_TEXT_LIMIT,
 };
 use crate::sessions::{SessionSnapshot, SessionSummary};
 use crate::state::AppState;
@@ -302,6 +306,114 @@ fn parse_file_id(payload: DownloadTargetPayload) -> Result<String, AppError> {
     Ok(id)
 }
 
+fn parse_file_path(value: Value) -> Result<String, AppError> {
+    let path = value.as_str().ok_or_else(|| {
+        AppError::configuration("Invalid request: the file path must be a string.")
+    })?;
+    crate::protocol::validate_managed_path(path)?;
+    Ok(path.to_owned())
+}
+
+fn parse_optional_file_path(value: Value) -> Result<Option<String>, AppError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    parse_file_path(value).map(Some)
+}
+
+fn parse_file_boolean(value: Value, field: &str) -> Result<bool, AppError> {
+    value.as_bool().ok_or_else(|| {
+        AppError::configuration(format!("Invalid request: {field} must be a boolean."))
+    })
+}
+
+fn parse_file_upload_size(value: Value) -> Result<u64, AppError> {
+    let size = value.as_u64().ok_or_else(|| {
+        AppError::configuration("Invalid request: the upload size must be a positive integer.")
+    })?;
+    if size == 0 || size > MAX_MANAGED_FILE_BYTES {
+        return Err(AppError::configuration(
+            "Invalid request: the upload size must be at most 100 MiB.",
+        ));
+    }
+    Ok(size)
+}
+
+fn parse_file_upload_id(value: Value) -> Result<String, AppError> {
+    let id = value.as_str().ok_or_else(|| {
+        AppError::configuration("Invalid request: the upload id must be a string.")
+    })?;
+    if id.len() > 64 {
+        return Err(AppError::configuration(
+            "Invalid request: the upload id is invalid.",
+        ));
+    }
+    let parsed = uuid::Uuid::parse_str(id)
+        .map_err(|_| AppError::configuration("Invalid request: the upload id is invalid."))?;
+    Ok(parsed.to_string())
+}
+
+fn parse_file_upload_chunk(value: Value) -> Result<Vec<u8>, AppError> {
+    let data = value.as_str().ok_or_else(|| {
+        AppError::configuration("Invalid request: the upload chunk must be a string.")
+    })?;
+    let max_encoded = MAX_UPLOAD_CHUNK_BYTES.div_ceil(3) * 4;
+    if data.is_empty() || data.len() > max_encoded {
+        return Err(AppError::configuration(
+            "Invalid request: the upload chunk is invalid or too large.",
+        ));
+    }
+    let bytes = STANDARD.decode(data).map_err(|_| {
+        AppError::configuration("Invalid request: the upload chunk is not valid base64.")
+    })?;
+    if bytes.is_empty() || bytes.len() > MAX_UPLOAD_CHUNK_BYTES || STANDARD.encode(&bytes) != data {
+        return Err(AppError::configuration(
+            "Invalid request: the upload chunk is invalid or too large.",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn directory_is_writable(directory: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(directory).is_err() {
+        return false;
+    }
+    let probe = directory.join(format!(".hermes-write-probe-{}", uuid::Uuid::new_v4()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn resolve_downloads_directory(
+    platform_directory: Option<PathBuf>,
+    data_dir: &std::path::Path,
+) -> Result<PathBuf, AppError> {
+    if let Some(directory) = platform_directory {
+        if directory_is_writable(&directory) {
+            return Ok(directory);
+        }
+    }
+    let directory = data_dir.join("downloads");
+    crate::storage::atomic_file::prepare_private_dir(&directory)
+        .map_err(|_| AppError::internal("The Downloads folder could not be created."))?;
+    Ok(directory)
+}
+
+fn managed_downloads_directory(
+    app: &tauri::AppHandle,
+    data_dir: &std::path::Path,
+) -> Result<PathBuf, AppError> {
+    resolve_downloads_directory(app.path().download_dir().ok(), data_dir)
+}
+
 fn active_session_id(state: &AppState) -> Result<String, AppError> {
     state
         .sessions
@@ -349,6 +461,7 @@ pub async fn config_save(
 
     if previous.ticket != saved.ticket {
         let ticket = saved.ticket.as_deref().map(ticket::parse).transpose()?;
+        state.uploads.clear();
         if let Err(error) = state.sidecar.start(ticket).await {
             state
                 .events
@@ -380,6 +493,7 @@ pub async fn connection_connect(
         .as_deref()
         .map(ticket::parse)
         .transpose()?;
+    state.uploads.clear();
     state.sidecar.start(ticket).await
 }
 
@@ -389,6 +503,7 @@ pub async fn connection_disconnect(
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     ensure_main_window(&window)?;
+    state.uploads.clear();
     state.sidecar.shutdown().await;
     Ok(())
 }
@@ -739,6 +854,133 @@ pub async fn notices_get(
 ) -> Result<Vec<AppNotice>, AppError> {
     ensure_main_window(&window)?;
     Ok(state.notices.clone())
+}
+
+#[tauri::command]
+pub async fn files_list(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    path: Value,
+) -> Result<ManagedFileListing, AppError> {
+    ensure_main_window(&window)?;
+    let path = parse_optional_file_path(path)?;
+    let Some(local_port) = state.sidecar.local_port().await else {
+        return Err(crate::errors::connection_not_ready());
+    };
+    files::list_managed_files(local_port, &state.identity, path.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn files_create_directory(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    path: Value,
+) -> Result<ManagedFileEntry, AppError> {
+    ensure_main_window(&window)?;
+    let path = parse_file_path(path)?;
+    let Some(local_port) = state.sidecar.local_port().await else {
+        return Err(crate::errors::connection_not_ready());
+    };
+    files::create_managed_directory(local_port, &state.identity, &path).await
+}
+
+#[tauri::command]
+pub async fn files_delete(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    path: Value,
+    recursive: Value,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    let path = parse_file_path(path)?;
+    let recursive = parse_file_boolean(recursive, "recursive")?;
+    let Some(local_port) = state.sidecar.local_port().await else {
+        return Err(crate::errors::connection_not_ready());
+    };
+    files::delete_managed_path(local_port, &state.identity, &path, recursive).await
+}
+
+#[tauri::command]
+pub async fn files_download(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    path: Value,
+) -> Result<String, AppError> {
+    ensure_main_window(&window)?;
+    let path = parse_file_path(path)?;
+    let Some(local_port) = state.sidecar.local_port().await else {
+        return Err(crate::errors::connection_not_ready());
+    };
+    let transfer = files::open_managed_file_read(local_port, &state.identity, &path).await?;
+    let directory = managed_downloads_directory(&state.app, &state.data_dir)?;
+    files::save_download_transfer(transfer, &directory).await
+}
+
+#[tauri::command]
+pub async fn files_upload_begin(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    path: Value,
+    size: Value,
+) -> Result<String, AppError> {
+    ensure_main_window(&window)?;
+    let path = parse_file_path(path)?;
+    let size = parse_file_upload_size(size)?;
+    let Some(local_port) = state.sidecar.local_port().await else {
+        return Err(crate::errors::connection_not_ready());
+    };
+    files::begin_registered_upload(&state.uploads, local_port, &state.identity, &path, size).await
+}
+
+#[tauri::command]
+pub async fn files_upload_chunk(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    upload_id: Value,
+    data: Value,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    let upload_id = parse_file_upload_id(upload_id)?;
+    let bytes = match parse_file_upload_chunk(data) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if let Ok((upload, _)) = state.uploads.take(&upload_id) {
+                upload.cancel().await;
+            }
+            return Err(error);
+        }
+    };
+    let (mut upload, epoch) = state.uploads.take(&upload_id)?;
+    if let Err(error) = upload.write_chunk(&bytes).await {
+        upload.cancel().await;
+        return Err(error);
+    }
+    state.uploads.restore(upload_id, upload, epoch)
+}
+
+#[tauri::command]
+pub async fn files_upload_finish(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    upload_id: Value,
+) -> Result<ManagedFileEntry, AppError> {
+    ensure_main_window(&window)?;
+    let upload_id = parse_file_upload_id(upload_id)?;
+    let (upload, _) = state.uploads.take(&upload_id)?;
+    upload.finish().await
+}
+
+#[tauri::command]
+pub async fn files_upload_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    upload_id: Value,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    let upload_id = parse_file_upload_id(upload_id)?;
+    let (upload, _) = state.uploads.take(&upload_id)?;
+    upload.cancel().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1218,6 +1460,148 @@ mod tests {
                 parse_file_id(payload(invalid)).expect_err("invalid").code,
                 ErrorCode::Configuration
             );
+        }
+    }
+
+    #[test]
+    fn validates_managed_file_paths_and_booleans() {
+        assert_eq!(parse_file_path(json!("/home/a")).expect("path"), "/home/a");
+        assert_eq!(parse_optional_file_path(Value::Null).expect("absent"), None);
+        assert_eq!(
+            parse_optional_file_path(json!("/home/a")).expect("optional"),
+            Some("/home/a".to_owned())
+        );
+        for invalid in [
+            json!(5),
+            json!(null),
+            json!(""),
+            json!("bad\0path"),
+            json!("x".repeat(4097)),
+        ] {
+            assert_eq!(
+                parse_file_path(invalid).expect_err("bad path").code,
+                ErrorCode::Configuration
+            );
+        }
+        assert!(parse_file_boolean(json!(true), "recursive").expect("bool"));
+        assert!(!parse_file_boolean(json!(false), "recursive").expect("bool"));
+        for invalid in [json!("yes"), json!(1), Value::Null] {
+            assert_eq!(
+                parse_file_boolean(invalid, "recursive")
+                    .expect_err("bad bool")
+                    .code,
+                ErrorCode::Configuration
+            );
+        }
+    }
+
+    #[test]
+    fn validates_upload_sizes_and_ids() {
+        assert_eq!(parse_file_upload_size(json!(1)).expect("one"), 1);
+        assert_eq!(
+            parse_file_upload_size(json!(MAX_MANAGED_FILE_BYTES)).expect("max"),
+            MAX_MANAGED_FILE_BYTES
+        );
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!("5"),
+            Value::Null,
+            json!(MAX_MANAGED_FILE_BYTES + 1),
+        ] {
+            assert_eq!(
+                parse_file_upload_size(invalid).expect_err("bad size").code,
+                ErrorCode::Configuration
+            );
+        }
+        let id = "11111111-1111-4111-8111-111111111111";
+        assert_eq!(parse_file_upload_id(json!(id)).expect("id"), id);
+        for invalid in [json!(""), json!("not-a-uuid"), json!(5), Value::Null] {
+            assert_eq!(
+                parse_file_upload_id(invalid).expect_err("bad id").code,
+                ErrorCode::Configuration
+            );
+        }
+    }
+
+    #[test]
+    fn validates_canonical_upload_chunks_and_unknown_sessions() {
+        assert_eq!(
+            parse_file_upload_chunk(json!("aGVsbG8=")).expect("chunk"),
+            b"hello"
+        );
+        let max_chunk = vec![0u8; MAX_UPLOAD_CHUNK_BYTES];
+        let encoded = STANDARD.encode(&max_chunk);
+        assert_eq!(
+            parse_file_upload_chunk(json!(encoded))
+                .expect("max chunk")
+                .len(),
+            MAX_UPLOAD_CHUNK_BYTES
+        );
+        let oversized = STANDARD.encode(vec![0u8; MAX_UPLOAD_CHUNK_BYTES + 1]);
+        for invalid in [
+            json!(5),
+            Value::Null,
+            json!(""),
+            json!("aGVs bG8="),
+            json!("aGVsbG8"),
+            json!("aGVsbG8=="),
+            json!("aGVsbG8-"),
+            json!("AAAA===="),
+            json!(oversized),
+        ] {
+            assert_eq!(
+                parse_file_upload_chunk(invalid)
+                    .expect_err("bad chunk")
+                    .code,
+                ErrorCode::Configuration
+            );
+        }
+
+        let registry = crate::files::UploadRegistry::new();
+        let unknown = uuid::Uuid::new_v4().to_string();
+        let error = registry.take(&unknown).err().expect("unknown upload");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(
+            error.message,
+            "The upload session has expired or was cancelled."
+        );
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn resolves_platform_downloads_with_an_app_data_fallback() {
+        let data = tempfile::tempdir().expect("data");
+        let platform = tempfile::tempdir().expect("platform");
+        let chosen = resolve_downloads_directory(Some(platform.path().to_path_buf()), data.path())
+            .expect("platform");
+        assert_eq!(chosen, platform.path());
+
+        // An unusable platform path (an existing file) falls back to app-data downloads.
+        let blocker = data.path().join("not-a-directory");
+        std::fs::write(&blocker, b"x").expect("blocker");
+        let chosen = resolve_downloads_directory(Some(blocker), data.path()).expect("fallback");
+        assert_eq!(chosen, data.path().join("downloads"));
+        assert!(chosen.is_dir());
+
+        let chosen = resolve_downloads_directory(None, data.path()).expect("no platform dir");
+        assert_eq!(chosen, data.path().join("downloads"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let readonly = tempfile::tempdir().expect("readonly");
+            let directory = readonly.path().join("downloads");
+            std::fs::create_dir(&directory).expect("downloads dir");
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod");
+            let chosen = resolve_downloads_directory(Some(directory.clone()), data.path())
+                .expect("unwritable fallback");
+            assert_eq!(chosen, data.path().join("downloads"));
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+                .expect("restore chmod");
         }
     }
 }

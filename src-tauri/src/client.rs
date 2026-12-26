@@ -360,7 +360,7 @@ fn rtt_millis(elapsed: Duration) -> u64 {
     (((micros + 500) / 1000).max(1)).min(u64::MAX as u128) as u64
 }
 
-async fn connect_and_hello(
+pub(crate) async fn connect_and_hello(
     local_port: u16,
     identity: &Identity,
     timeouts: ExchangeTimeouts,
@@ -848,7 +848,7 @@ impl Drop for ControlTask {
     }
 }
 
-struct FrameReader<R> {
+pub(crate) struct FrameReader<R> {
     reader: R,
     decoder: LineDecoder,
     queue: VecDeque<String>,
@@ -865,8 +865,20 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         }
     }
 
-    fn set_line_limit(&mut self, max_line_bytes: usize) {
+    pub(crate) fn set_line_limit(&mut self, max_line_bytes: usize) {
         self.decoder.set_max_line_bytes(max_line_bytes);
+    }
+
+    /// Hands the raw stream to a counted reader, preserving bytes already
+    /// buffered past the last consumed line.
+    pub(crate) fn into_raw_parts(mut self) -> (R, Vec<u8>) {
+        let mut buffered = Vec::new();
+        for line in self.queue.drain(..) {
+            buffered.extend_from_slice(line.as_bytes());
+            buffered.push(b'\n');
+        }
+        buffered.extend(self.decoder.take_pending());
+        (self.reader, buffered)
     }
 
     /// All bytes buffered but not yet consumed, for switching the stream
@@ -884,7 +896,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// Reads one frame, failing once the absolute `deadline` has passed. The
     /// wait is recomputed on every socket read, so a peer that drips bytes
     /// cannot renew it.
-    async fn next(&mut self, deadline: Instant, message: &str) -> Result<String, AppError> {
+    pub(crate) async fn next(
+        &mut self,
+        deadline: Instant,
+        message: &str,
+    ) -> Result<String, AppError> {
         self.next_with(message, || deadline).await
     }
 
@@ -893,6 +909,25 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// timeout and expects a slow but steady peer to keep the transfer alive.
     async fn next_idle(&mut self, idle: Duration, message: &str) -> Result<String, AppError> {
         self.next_with(message, || Instant::now() + idle).await
+    }
+
+    /// Verifies no buffered or in-flight frame data follows the last consumed
+    /// line and that the peer closed the connection before the timeout.
+    pub(crate) async fn expect_eof(
+        &mut self,
+        timeout: Duration,
+        message: &str,
+    ) -> Result<bool, AppError> {
+        if !self.queue.is_empty() || self.decoder.has_pending() {
+            return Ok(false);
+        }
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(timeout, self.reader.read(&mut probe)).await {
+            Ok(Ok(0)) => Ok(true),
+            Ok(Ok(_)) => Ok(false),
+            Ok(Err(error)) => Err(map_io_error(&error)),
+            Err(_) => Err(AppError::timeout(message)),
+        }
     }
 
     async fn next_with(

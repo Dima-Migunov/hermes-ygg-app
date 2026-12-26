@@ -60,6 +60,10 @@ operator must allowlist the new one.
 - Model picker backed by the channel's bounded model catalog; selection runs
   `/model <model> --provider <slug>` through the gateway.
 - Copy actions for the client Yggdrasil address and public key.
+- Managed files: a Files view lists, downloads, uploads, creates folders in,
+  and deletes files on the Hermes host when the server advertises the
+  negotiated `managed-files` feature. Older servers show a clear unsupported
+  message. Downloads land in the local Downloads folder and show the saved path.
 - System / Light / Dark appearance.
 - Connection states: disconnected, connecting, connected, error.
 - User-safe errors, including the `/ygg_allow` hint for `unauthorized`.
@@ -126,10 +130,12 @@ and [docs/release.md](docs/release.md).
 | `tests/release/` | Tooling and release tests. |
 | `src-tauri/tests/` | Fake-server and sidecar-manager integration tests. |
 
-The renderer reaches Rust through thirteen Tauri commands and three events:
-identity/config, connection, sessions, prompt submission, `prompt:event`,
-`connection:status-changed`, and `history:changed`. Every command checks the
-`main` window label and validates its payload.
+The renderer reaches Rust only through the frozen `IpcApi` Tauri commands
+(`identity_get`, config, connection, sessions, prompts, attachments, managed
+files, downloads, clipboard, notices, updates) and the `prompt:event`,
+`connection:status-changed`, `history:changed`, `app:notice`, `updater:state`,
+and `download:state` events. Every command checks the `main` window label and
+validates its payload. There is no generic filesystem, shell, or HTTP command.
 
 The client runs one `yggstack` child process:
 
@@ -151,9 +157,10 @@ generative-UI registry and availability context, the shared Markdown pipeline,
 the generic chat reducer and stored-thread mapping, download helpers and
 preview caches, composer attachment helpers, the injected-port chat controller
 hooks, and the shared React components (`MessageItem`, `MessageAttachments`,
-`ServedFiles`, `ToolProgressLine`, `Composer`, `SessionList`, `CommandPalette`,
-`ModelPicker`, `ComposerMetadata`, `UserMessageRail`, `PromptQueue`,
-`AppearancePanel`, `CopyButton`, `ui/` primitives). This app
+`ServedFiles`, `FilesPage`, `ToolProgressLine`, `Composer`, `SessionList`,
+`CommandPalette`, `ModelPicker`, `ComposerMetadata`, `UserMessageRail`,
+`PromptQueue`, `AppearancePanel`, `CopyButton`, `ui/` primitives, plus the
+managed-file listing parser and path/size helpers). This app
 keeps only its transport types (`ClientConfig`, `Identity`, the hello handshake), its screens (`App`, `Transcript`, `SessionWorkspace`, settings, sidebar, `bridge`, `chatModelAdapter`, `generativeUi.tsx`), its
 workspace-retention and scroll/rail hooks, and its theme stylesheet.
 
@@ -181,6 +188,55 @@ and a 64 KiB line cap:
 5. Server sends `start`, zero or more `delta`, then `done` or `error`.
 
 The full exchange and error table are in [docs/protocol.md](docs/protocol.md).
+
+## Managed files
+
+The client hello lists `managed-files`. When the server's signed hello
+advertises it too, each managed-files operation opens a dedicated TCP
+connection, completes the challenge/signed hello, and sends one newline-
+delimited JSON request frame capped at 64 KiB:
+
+```json
+{"type":"files_list","path":"/home/operator"}
+{"type":"files_read","path":"/home/operator/report.txt"}
+{"type":"files_upload","path":"/home/operator/report.txt","size":11}
+{"type":"files_mkdir","path":"/home/operator/new/nested"}
+{"type":"files_delete","path":"/home/operator/old","recursive":true}
+```
+
+Responses are validated: `files_list` frames are capped at 256 KiB and 1000
+entries with ordered `roots` metadata (`Home` and `Served files`) and malformed
+entries/roots dropped; `files_read_start` carries `path`, `name`, `size`, and
+`mime_type` followed by exactly `size` raw bytes in at most 256 KiB chunks;
+`files_upload_ready` precedes exactly `size` raw bytes and the `files_upload`
+entry result; `files_mkdir` returns the created entry and `files_delete`
+confirms deletion. Files are capped at 100 MiB, paths at 4096 UTF-8 bytes, and
+transfers use a 30-second idle timeout. Stable error values
+(`managed_files_unavailable`, `invalid_path`, `path_forbidden`, `not_found`,
+`not_a_file`, `not_a_directory`, `conflict`, `directory_not_empty`,
+`file_too_large`, `io_error`) map to path-free messages, as do the generic
+protocol values (`unauthorized`, `timeout`, `rate_limited`, `invalid_prompt`,
+`prompt_too_large`, `internal_error`). A server that does not advertise
+`managed-files` gets no request and the Files view shows "File management is
+not supported by this server."
+
+The bridge exposes `files_list`, `files_create_directory`, `files_delete`,
+`files_download`, `files_upload_begin`, `files_upload_chunk`,
+`files_upload_finish`, and `files_upload_cancel`. Paths are non-empty, at most
+4096 bytes, and NUL-free; upload chunks are canonical base64 of at most 1 MiB
+decoded; upload session ids are unguessable UUIDs rejected after finish,
+cancel, error, or disconnect; uploads total at most 100 MiB. At most 4
+concurrent upload sessions are kept (the oldest is evicted above that) and idle
+sessions expire after 120 seconds. Downloads validate the remote exchange
+before creating local directories, then stream through Rust into the platform
+Downloads directory (falling back to `<app data>/downloads` when unavailable or
+unwritable) into a sibling `.part` file with exact-size verification, fsync,
+and atomic rename under a sanitized unique portable name, returning only the
+saved absolute path. The renderer never receives file bytes for a managed
+download. The Files view is provided by the shared `FilesPage` with a
+sequential 1 MiB chunk bridge port; opening it closes the compact drawer,
+focuses the heading, preserves the chat workspace and composer, and Back
+returns focus to the Files sidebar action.
 
 ## Data and security
 

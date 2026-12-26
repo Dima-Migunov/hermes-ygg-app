@@ -6,6 +6,7 @@ pub mod commands;
 pub mod downloads;
 pub mod errors;
 pub mod events;
+pub mod files;
 pub mod hexutil;
 pub mod identity;
 pub mod line_decoder;
@@ -75,6 +76,14 @@ const COMMANDS: &[&str] = &[
     "model_select",
     "attachment_read",
     "clipboard_read_image",
+    "files_list",
+    "files_create_directory",
+    "files_delete",
+    "files_download",
+    "files_upload_begin",
+    "files_upload_chunk",
+    "files_upload_finish",
+    "files_upload_cancel",
     "downloads_list",
     "download_start",
     "download_pause",
@@ -126,6 +135,14 @@ pub fn run() {
             commands::model_select,
             commands::attachment_read,
             commands::clipboard_read_image,
+            commands::files_list,
+            commands::files_create_directory,
+            commands::files_delete,
+            commands::files_download,
+            commands::files_upload_begin,
+            commands::files_upload_chunk,
+            commands::files_upload_finish,
+            commands::files_upload_cancel,
             commands::downloads_list,
             commands::download_start,
             commands::download_pause,
@@ -210,7 +227,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
     let status_callback: crate::sidecar::manager::StatusCallback = {
         let events = Arc::clone(&events);
         let handle = app.handle().clone();
+        let uploads_handle = app.handle().clone();
         Arc::new(move |status: ConnectionStatus| {
+            if let Some(state) = uploads_handle.try_state::<AppState>() {
+                state.uploads.apply_connection_status(&status);
+            }
             if let Some(window) = handle.get_webview_window("main") {
                 let label = match status.state {
                     protocol::ConnectionState::Disconnected => "Disconnected",
@@ -251,6 +272,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         identity.clone(),
         Arc::clone(&events),
     ));
+    let uploads = Arc::new(crate::files::UploadRegistry::new());
     let coordinator = Arc::new(PromptCoordinator::new(
         identity.clone(),
         Arc::clone(&sidecar),
@@ -273,6 +295,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         sessions,
         coordinator: Arc::clone(&coordinator),
         downloads,
+        uploads: Arc::clone(&uploads),
         updater,
         catalogs: CatalogCache::new(),
         events: Arc::clone(&events),
@@ -287,6 +310,16 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
     tauri::async_runtime::spawn({
         let sidecar = Arc::clone(&sidecar);
         async move { sidecar.monitor().await }
+    });
+
+    // Periodic sweep so abandoned upload sessions close their sockets even when
+    // no further registry operation arrives.
+    let sweeper_uploads = Arc::clone(&uploads);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(crate::files::UPLOAD_SWEEP_INTERVAL).await;
+            sweeper_uploads.sweep_expired();
+        }
     });
 
     match initial_ticket {
@@ -397,6 +430,7 @@ fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
             if state.shutdown_started.swap(true, Ordering::SeqCst) {
                 return;
             }
+            state.uploads.clear();
             (Arc::clone(&state.coordinator), Arc::clone(&state.sidecar))
         };
 
@@ -434,6 +468,9 @@ fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
     };
     let coordinator = Arc::clone(&state.coordinator);
     let sidecar = Arc::clone(&state.sidecar);
+    if matches!(lifecycle, Lifecycle::Suspend) {
+        state.uploads.clear();
+    }
 
     static LIFECYCLE_LOCK: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> =
         std::sync::OnceLock::new();

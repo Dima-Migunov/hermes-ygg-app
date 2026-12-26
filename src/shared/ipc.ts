@@ -3,6 +3,8 @@ import type {
   AttachmentPayload,
   ConnectionStatus,
   DownloadState,
+  ManagedFileEntry,
+  ManagedFileListing,
   ModelCatalog,
   PromptEvent,
   SessionDeletionResult,
@@ -59,6 +61,14 @@ export interface IpcApi {
   modelsCatalog(sessionId: string): Promise<ModelCatalog>
   selectModel(sessionId: string, model: string, provider: string, mode?: string): Promise<string>
   attachmentRead(sessionId: string, attachmentId: string): Promise<string>
+  filesList(path?: string): Promise<ManagedFileListing>
+  filesCreateDirectory(path: string): Promise<ManagedFileEntry>
+  filesDelete(path: string, recursive: boolean): Promise<void>
+  filesDownload(path: string): Promise<string>
+  filesUploadBegin(path: string, size: number): Promise<string>
+  filesUploadChunk(uploadId: string, data: string): Promise<void>
+  filesUploadFinish(uploadId: string): Promise<ManagedFileEntry>
+  filesUploadCancel(uploadId: string): Promise<void>
   listDownloads(): Promise<DownloadState[]>
   startDownload(fileId: string): Promise<DownloadState>
   pauseDownload(fileId: string): Promise<DownloadState>

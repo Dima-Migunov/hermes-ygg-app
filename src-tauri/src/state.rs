@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use crate::catalogs::CatalogCache;
 use crate::downloads::DownloadManager;
 use crate::events::EventSink;
+use crate::files::UploadRegistry;
 use crate::identity::Identity;
 use crate::prompt::PromptCoordinator;
 use crate::protocol::AppNotice;
@@ -21,6 +22,7 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub coordinator: Arc<PromptCoordinator>,
     pub downloads: Arc<DownloadManager>,
+    pub uploads: Arc<UploadRegistry>,
     pub updater: Arc<UpdaterController>,
     pub catalogs: CatalogCache,
     pub events: Arc<dyn EventSink>,
