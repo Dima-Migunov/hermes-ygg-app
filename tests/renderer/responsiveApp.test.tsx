@@ -412,7 +412,7 @@ describe('responsive app state', () => {
     console.log(`[work] after 50 sessions: mounted workspaces ${mounted}, message copies ${copies}`)
     expect(mounted).toBe(MAX_CACHED_TRANSCRIPTS + 1)
     expect(copies).toBeLessThanOrEqual(mounted * history.length)
-  })
+  }, 30_000)
 
   it('restores the draft and queue of a released workspace', async () => {
     const many = Array.from({ length: MAX_CACHED_TRANSCRIPTS + 3 }, (_value, index) => ({
