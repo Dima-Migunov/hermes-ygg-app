@@ -3,8 +3,8 @@
 # and that file in sync (tests/release/toolchain.test.mjs enforces it).
 # Build from the app root so `.toolchain.json` is in the context:
 #   docker build -f container/Dockerfile -t hermes-ygg-builder .
-ARG NODE_VERSION=26.14.0
-ARG GO_VERSION=1.27.4
+ARG NODE_VERSION=26.15.1
+ARG GO_VERSION=1.27.5
 ARG GOMOBILE_VERSION=v0.0.0-20261210021432-8278c22f72ca
 FROM golang:${GO_VERSION}-trixie AS go-toolchain
 FROM node:${NODE_VERSION}-bookworm

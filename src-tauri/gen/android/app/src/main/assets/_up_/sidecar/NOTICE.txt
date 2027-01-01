@@ -1,11 +1,11 @@
 Yggdrasil sidecar notice
 ========================
 
-This application bundles yggstack 1.0.7, built from
+This application bundles yggstack 1.0.8, built from
 https://github.com/yggdrasil-network/yggdrasil-go
 
-Upstream release artifacts are republished at
-https://github.com/Dima-Migunov/hermes-ygg-channel/releases/tag/yggstack-1.0.7
+Upstream release artifacts are published at
+https://github.com/yggdrasil-network/yggstack/releases/tag/1.0.8
 
 Yggdrasil and yggstack are licensed under the GNU Lesser General Public
 License, version 3. The full license text is in LICENSE-yggdrasil.txt.

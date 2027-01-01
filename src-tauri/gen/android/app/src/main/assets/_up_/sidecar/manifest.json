@@ -1,23 +1,23 @@
 {
-  "version": "1.0.7",
+  "version": "1.0.8",
   "source": "https://github.com/yggdrasil-network/yggdrasil-go",
-  "release": "https://github.com/Dima-Migunov/hermes-ygg-channel/releases/download/yggstack-1.0.7",
+  "release": "https://github.com/yggdrasil-network/yggstack/releases/download/1.0.8",
   "assets": {
     "x86_64-unknown-linux-gnu": {
       "file": "yggstack-linux-amd64-static",
-      "sha256": "148bcd928b70ad383e08081f341d7cb1e54d4c5dc444804b79d794a30d7c6555"
+      "sha256": "fe81339e2800d347ac1cd033dfcba9e47ab2a46d05462442bcbc0ee0bc9c6cc4"
     },
     "aarch64-unknown-linux-gnu": {
       "file": "yggstack-linux-arm64-static",
-      "sha256": "75513a28938a10cf77afa95f1f86d9f460cc9d3238ca0e37bbae142322f4b448"
+      "sha256": "3bdb10f4a6f287b4344521c852c04e8821b4c41c98dfb3a7749631efc43cb6bc"
     },
     "aarch64-apple-darwin": {
       "file": "yggstack-darwin-arm64",
-      "sha256": "7d6a41ff251fc5544d32fa9e755ae86539f92cb9649b19aa5d30dbe682a9819d"
+      "sha256": "53902940098effb99f008dd2f655146e51ca8f4e150891eeb640866af6ada965"
     },
     "x86_64-pc-windows-msvc": {
       "file": "yggstack-windows-amd64.exe",
-      "sha256": "d8ce4603be03c91016880ea45eb2ece95087b6ff86695521a946c782679cd1c7"
+      "sha256": "f330eef00d407bc2a16566bdf65bbf4d5b4b184475a504e17bfe0b921bd6b91b"
     }
   }
 }

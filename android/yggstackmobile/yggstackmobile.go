@@ -1,5 +1,5 @@
 // Package yggstackmobile embeds a Yggdrasil node (via the upstream
-// yggstack netstack, pinned to the same 1.0.7 release as the desktop
+// yggstack netstack, pinned to the same 1.0.8 release as the desktop
 // sidecar) behind a small gomobile-friendly API: start a node with a
 // hex private key, peers, optional listen URIs, and optional local /
 // remote TCP port mappings, then stop it. The Android app binds this
@@ -107,7 +107,7 @@ func (n *Node) stopLocked() {
 	if cur.remote != nil {
 		cur.remote.Close()
 	}
-	// Upstream 1.0.7 netstack exposes no Close; core.Stop tears down
+	// Upstream 1.0.8 netstack exposes no Close; core.Stop tears down
 	// the packet connection its goroutines are bound to.
 	cur.core.Stop()
 }

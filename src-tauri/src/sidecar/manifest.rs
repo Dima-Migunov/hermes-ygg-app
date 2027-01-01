@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn pins_four_desktop_assets_with_digests() {
         let manifest = manifest();
-        assert_eq!(manifest.version, "1.0.7");
+        assert_eq!(manifest.version, "1.0.8");
         assert_eq!(manifest.assets.len(), 4);
         for target in [
             "x86_64-unknown-linux-gnu",

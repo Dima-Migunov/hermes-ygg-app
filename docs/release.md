@@ -87,7 +87,7 @@ second verifies every checksum and the pinned sidecar digests.
 
 The Android target (arm64, API 24+) runs the same renderer and Rust backend
 as desktop. The Yggdrasil node runs in-process: the Go wrapper in
-`android/yggstackmobile` (built on the same pinned yggstack 1.0.7 packages
+`android/yggstackmobile` (built on the same pinned yggstack 1.0.8 packages
 as the desktop sidecar) is bound with `gomobile` into
 `src-tauri/gen/android/app/libs/yggstackmobile.aar` (gitignored, like the
 desktop sidecar binaries), and the loopback TCP listener it opens is the
