@@ -40,6 +40,10 @@ describe('CI workflows', () => {
     expect(release).toContain('updater signing material')
   })
 
+  it('disables the Go linkname check required by the Android AAR dependency', () => {
+    expect(read('scripts/build-android-aar.sh')).toContain('-ldflags=-checklinkname=0')
+  })
+
   it('builds the four supported desktop targets', () => {
     const release = read('.github/workflows/release.yml')
     expect(release).toContain('windows-latest')

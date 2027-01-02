@@ -27,11 +27,14 @@ export PATH="$(go env GOPATH)/bin:$PATH"
 
 # Modern gomobile refuses to bind unless x/mobile is a tool dependency
 # of the module; that directive is committed in android/yggstackmobile/go.mod.
+# yggdrasil-go's anet dependency uses //go:linkname, which Go 1.23+ rejects
+# unless the Android linker check is disabled.
 gomobile init
 (cd android/yggstackmobile && gomobile bind \
   -target=android/arm64 \
   -androidapi 24 \
   -javapkg=com.number0.hermesyggapp \
+  -ldflags=-checklinkname=0 \
   -o "../../$output" \
   .)
 
